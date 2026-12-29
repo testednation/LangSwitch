@@ -1,6 +1,7 @@
 #include "langswitch/advanced_features.hpp"
 #include "langswitch/catalog.hpp"
 #include "langswitch/i18n.hpp"
+#include "langswitch/string_overlay.hpp"
 #include "langswitch/sys_replace.hpp"
 #include "langswitch/xml_builders.hpp"
 
@@ -169,6 +170,36 @@ int main() {
     assert(parsed_kit[1].rel_path == "CBS/fr-CA/lp.cab");
     assert(parsed_kit[1].sha256_hex == kit_files[1].sha256_hex);
 
-    std::cout << "All LangSwitch v0.3.2 portable parser, catalog, .langkit, profile & i18n tests passed!\n";
+    // 8. v0.4.0: Tier-3 .ini String Overlay parser/serializer & Win32 RT_STRING UTF-16 block codec
+    assert(normalize_overlay_module_name("C:\\Windows\\System32\\en-US\\Notepad.exe.mui") == "notepad.exe");
+    const std::string sample_ini =
+        "\xEF\xBB\xBF; comment\n"
+        "[meta]\nlang=fr-CA\nfallback=en-US\n\n"
+        "[notepad.exe.strings]\n1=Sans titre\n5=Bloc-notes\\nLigne 2\n\n"
+        "[global.text]\n&File=&Fichier\nCancel=Annuler\n";
+    auto ov = parse_string_overlay_ini(sample_ini);
+    assert(ov.lang == "fr-CA" && ov.fallback == "en-US");
+    auto id1 = lookup_overlay_string_by_id(ov, "C:\\Windows\\System32\\en-US\\notepad.exe.mui", 1);
+    assert(id1.has_value() && *id1 == "Sans titre");
+    auto id5 = lookup_overlay_string_by_id(ov, "notepad.exe", 5);
+    assert(id5.has_value() && *id5 == "Bloc-notes\nLigne 2");
+    auto txt = lookup_overlay_text(ov, "anything.exe", "&File");
+    assert(txt.has_value() && *txt == "&Fichier");
+
+    auto ov_rt = parse_string_overlay_ini(serialize_string_overlay_ini(ov));
+    assert(lookup_overlay_string_by_id(ov_rt, "notepad.exe", 5) == id5);
+    assert(lookup_overlay_text(ov_rt, "x.exe", "Cancel") == std::optional<std::string>("Annuler"));
+
+    std::array<std::u16string, 16> blk{};
+    blk[0] = utf8_to_u16("Français — 日本語");
+    blk[7] = utf8_to_u16("Enregistrer &sous...");
+    auto raw_blk = encode_rt_string_block(blk);
+    std::array<std::u16string, 16> blk_rt{};
+    assert(decode_rt_string_block(raw_blk, blk_rt));
+    assert(u16_to_utf8(blk_rt[0]) == "Français — 日本語");
+    assert(u16_to_utf8(blk_rt[7]) == "Enregistrer &sous...");
+    assert(blk_rt[15].empty());
+
+    std::cout << "All LangSwitch v0.4.0 portable parser, catalog, .langkit, overlay, RT_STRING & i18n tests passed!\n";
     return 0;
 }

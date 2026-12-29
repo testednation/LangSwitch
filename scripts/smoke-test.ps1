@@ -65,13 +65,26 @@ foreach ($bin in $expectedBins) {
     }
 }
 
+$expectedShims = @("langswitch_shim-x64.dll", "langswitch_shim-x86.dll")
+foreach ($dll in $expectedShims) {
+    $full = Join-Path $resolvedDir $dll
+    if (-not (Test-Path $full)) {
+        throw "Missing required shim DLL: $full"
+    }
+    $fi = Get-Item $full
+    Write-Host ("[PE] {0}: {1:N0} bytes" -f $dll, $fi.Length)
+    if ($fi.Length -lt 16384) {
+        throw "$dll is unexpectedly small ($($fi.Length) bytes)"
+    }
+}
+
 $x64  = Join-Path $resolvedDir "LangSwitch-x64.exe"
 $x86  = Join-Path $resolvedDir "LangSwitch-x86.exe"
 $stub = Join-Path $resolvedDir "LangSwitch.exe"
 
-# 2. Direct x64 CLI audit & full Win32 GUI/crypto/profile smoke suite
+# 2. Direct x64 CLI audit & full Win32 GUI/crypto/profile/Tier-3 smoke suite
 Invoke-Checked -Label "x64 --audit" -ExePath $x64 -ArgsList @("--audit") -MustContain @(
-    "LangSwitch v0.3.2 System Audit",
+    "LangSwitch v0.4.0 System Audit",
     "Build: 64-bit (x64)",
     "Active UI:"
 )
@@ -84,24 +97,28 @@ Invoke-Checked -Label "x64 --smoke-test" -ExePath $x64 -ArgsList @("--smoke-test
     "[PASS] .langkit Tamper Rejection:",
     "[PASS] Profile Save/List/Delete:",
     "[PASS] Per-App Locale Launcher:",
+    "[PASS] Static .mui Compiler:",
+    "[PASS] Live IAT Shim DLL:",
     "ALL PASSED"
 )
 
-# 3. Direct x86 (WoW64) CLI audit & full Win32 GUI/crypto/profile smoke suite
+# 3. Direct x86 (WoW64) CLI audit & full Win32 GUI/crypto/profile/Tier-3 smoke suite
 Invoke-Checked -Label "x86 --audit" -ExePath $x86 -ArgsList @("--audit") -MustContain @(
-    "LangSwitch v0.3.2 System Audit",
+    "LangSwitch v0.4.0 System Audit",
     "Build: 32-bit (x86)",
     "Active UI:"
 )
 Invoke-Checked -Label "x86 --smoke-test" -ExePath $x86 -ArgsList @("--smoke-test") -MustContain @(
     "[PASS] Win32 GUI & Icon:",
     "[PASS] .langkit Tamper Rejection:",
+    "[PASS] Static .mui Compiler:",
+    "[PASS] Live IAT Shim DLL:",
     "ALL PASSED"
 )
 
 # 4. Universal LangSwitch.exe stub -> auto-dispatch to native x64 + handle inheritance
 Invoke-Checked -Label "Universal Stub --audit" -ExePath $stub -ArgsList @("--audit") -MustContain @(
-    "LangSwitch v0.3.2 System Audit",
+    "LangSwitch v0.4.0 System Audit",
     "Build: 64-bit (x64)"
 )
 Invoke-Checked -Label "Universal Stub --smoke-test" -ExePath $stub -ArgsList @("--smoke-test") -MustContain @(
@@ -110,7 +127,7 @@ Invoke-Checked -Label "Universal Stub --smoke-test" -ExePath $stub -ArgsList @("
 
 # 5. Non-destructive CLI commands (--help & --reclaim)
 Invoke-Checked -Label "x64 --help" -ExePath $x64 -ArgsList @("--help") -MustContain @(
-    "LangSwitch v0.3.2 CLI Usage:"
+    "LangSwitch v0.4.0 CLI Usage:"
 )
 Invoke-Checked -Label "x64 --reclaim" -ExePath $x64 -ArgsList @("--reclaim") -MustContain @(
     "Reclaimed"

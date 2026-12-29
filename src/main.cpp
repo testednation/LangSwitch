@@ -5,6 +5,7 @@
 #include "langswitch/net_fe3.hpp"
 #include "langswitch/office_c2r.hpp"
 #include "langswitch/os_detect.hpp"
+#include "langswitch/string_overlay.hpp"
 #include "langswitch/sys_replace.hpp"
 
 #include <windows.h>
@@ -92,7 +93,7 @@ int run_smoke_suite(HINSTANCE hInstance, bool include_network) {
         if (!ok) ++failures;
     };
 
-    std::cout << "=== LangSwitch v0.3.2 Windows Smoke Test ===\n";
+    std::cout << "=== LangSwitch v0.4.0 Windows Smoke Test ===\n";
 
     // 1. OS, Office & System File Integration audit
     auto os = ls::detect_os_info();
@@ -127,11 +128,11 @@ int run_smoke_suite(HINSTANCE hInstance, bool include_network) {
         std::filesystem::create_directories(payload.parent_path(), ec);
         {
             std::ofstream ofs(payload, std::ios::binary | std::ios::trunc);
-            ofs << "LangSwitch-v0.3.2-smoke";
+            ofs << "LangSwitch-v0.4.0-smoke";
         }
         std::string sha, sha_err;
         bool sha_ok = ls::compute_file_sha256_hex(payload.string(), sha, sha_err);
-        // Expected SHA-256("LangSwitch-v0.3.2-smoke") verified by BCrypt CNG
+        // Expected SHA-256("LangSwitch-v0.4.0-smoke") verified by BCrypt CNG
         check("BCrypt SHA-256", sha_ok && sha.size() == 64, sha_ok ? sha : sha_err);
 
         if (sha_ok) {
@@ -147,7 +148,7 @@ int run_smoke_suite(HINSTANCE hInstance, bool include_network) {
             // Corrupt 1 byte and verify tamper rejection
             {
                 std::ofstream ofs(payload, std::ios::binary | std::ios::trunc);
-                ofs << "LangSwitch-v0.3.2-TAMPER";
+                ofs << "LangSwitch-v0.4.0-TAMPER";
             }
             std::string tamper_err;
             bool tamper_rejected = !ls::import_langkit_bundle(kit_dir.string(), nullptr, tamper_err) &&
@@ -195,7 +196,94 @@ int run_smoke_suite(HINSTANCE hInstance, bool include_network) {
         check("Per-App Locale Launcher", launched, launched ? ("Launched " + cmd_exe + " with UI=fr-CA") : lerr);
     }
 
-    // 7. Optional live Microsoft FE3 SOAP 1.2 + DisplayCatalog network probe
+    // 7. Tier-3 Fallback: Static .mui Satellite Compiler (zero-hook RT_STRING patch + LoadStringW verify)
+    {
+        std::error_code ec;
+        std::filesystem::path src_mui;
+        for (const wchar_t* cand : {L"notepad.exe.mui", L"cmd.exe.mui", L"winver.exe.mui", L"sort.exe.mui"}) {
+            std::filesystem::path p = std::filesystem::path(sys_dir) / L"en-US" / cand;
+            if (std::filesystem::exists(p, ec)) { src_mui = p; break; }
+        }
+        bool mui_ok = false;
+        std::string detail;
+        if (!src_mui.empty()) {
+            // Find the first non-empty string resource ID in src_mui
+            uint32_t sample_id = 0;
+            HMODULE hm = LoadLibraryExW(src_mui.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+            if (hm) {
+                wchar_t probe[256]{};
+                for (uint32_t id = 1; id < 20000; ++id) {
+                    if (LoadStringW(hm, id, probe, 256) > 0) {
+                        sample_id = id;
+                        break;
+                    }
+                }
+                FreeLibrary(hm);
+            }
+            if (sample_id > 0) {
+                std::filesystem::path tmp = std::filesystem::temp_directory_path(ec) /
+                                            ("LangSwitchMuiSmoke_" + std::to_string(GetCurrentProcessId()));
+                std::filesystem::create_directories(tmp, ec);
+                std::filesystem::path ini_p = tmp / "overlay.ini";
+                std::filesystem::path out_mui = tmp / src_mui.filename();
+                const std::string mod_key = ls::normalize_overlay_module_name(ls::wide_to_utf8(src_mui.wstring()));
+                const std::string expected_utf8 = "LangSwitch_MUI_Verified_FR";
+                {
+                    std::ofstream ofs(ini_p, std::ios::binary | std::ios::trunc);
+                    ofs << "[meta]\nlang=fr-CA\n\n[" << mod_key << ".strings]\n"
+                        << sample_id << "=" << expected_utf8 << "\n";
+                }
+                ls::MuiCompileStats st{};
+                std::string cerr;
+                if (ls::compile_mui_from_ini(ls::wide_to_utf8(src_mui.wstring()),
+                                             ls::wide_to_utf8(ini_p.wstring()),
+                                             ls::wide_to_utf8(out_mui.wstring()),
+                                             st, nullptr, cerr)) {
+                    HMODULE ho = LoadLibraryExW(out_mui.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+                    if (ho) {
+                        wchar_t read_buf[256]{};
+                        int n = LoadStringW(ho, sample_id, read_buf, 256);
+                        FreeLibrary(ho);
+                        std::string actual = (n > 0) ? ls::wide_to_utf8(read_buf) : "";
+                        mui_ok = (actual == expected_utf8 && st.strings_replaced >= 1);
+                        detail = mui_ok
+                            ? ("Patched " + mod_key + " ID " + std::to_string(sample_id) + " -> '" + actual +
+                               "' (blocks=" + std::to_string(st.blocks_scanned) + ")")
+                            : ("Expected '" + expected_utf8 + "', got '" + actual + "'");
+                    } else {
+                        detail = "Failed reloading compiled .mui";
+                    }
+                } else {
+                    detail = cerr;
+                }
+                std::filesystem::remove_all(tmp, ec);
+            } else {
+                detail = "No RT_STRING ID found in " + ls::wide_to_utf8(src_mui.wstring());
+            }
+        } else {
+            detail = "No System32\\en-US\\*.mui found";
+        }
+        check("Static .mui Compiler", mui_ok, detail);
+    }
+
+    // 8. Tier-3 Fallback: Live PE IAT Shim DLL injection & capture output verification
+    {
+        std::error_code ec;
+        std::filesystem::path cap_ini = std::filesystem::temp_directory_path(ec) /
+                                        ("LangSwitchShimCap_" + std::to_string(GetCurrentProcessId()) + ".ini");
+        std::filesystem::remove(cap_ini, ec);
+        std::string cmd_exe = ls::wide_to_utf8(std::wstring(sys_dir) + L"\\cmd.exe");
+        std::string serr;
+        bool attached = ls::launch_app_with_shim(cmd_exe, "/c exit 0", ls::wide_to_utf8(cap_ini.wstring()),
+                                                 true, true, nullptr, serr);
+        bool wrote_ini = std::filesystem::exists(cap_ini, ec) && std::filesystem::file_size(cap_ini, ec) > 0;
+        std::filesystem::remove(cap_ini, ec);
+        check("Live IAT Shim DLL", attached && wrote_ini,
+              (attached && wrote_ini) ? ("Attached shim DLL to " + cmd_exe + " & flushed capture .ini")
+                                      : (serr.empty() ? "Shim did not write capture .ini" : serr));
+    }
+
+    // 9. Optional live Microsoft FE3 SOAP 1.2 + DisplayCatalog network probe
     if (include_network) {
         auto fr = ls::find_language_by_tag("fr-CA");
         std::vector<ls::Fe3DownloadFile> files;
@@ -254,7 +342,7 @@ int run_cli(HINSTANCE hInstance, int argc, LPWSTR* argv) {
         auto os = ls::detect_os_info();
         auto off = ls::detect_office_audit();
         auto sys = ls::inspect_system_integration();
-        std::cout << "=== LangSwitch v0.3.2 System Audit ===\n"
+        std::cout << "=== LangSwitch v0.4.0 System Audit ===\n"
                   << "Build: "
 #if defined(_M_ARM64) || defined(__aarch64__)
                   << "ARM64\n"
@@ -337,6 +425,27 @@ int run_cli(HINSTANCE hInstance, int argc, LPWSTR* argv) {
         uint32_t cp = args.size() >= 4 ? static_cast<uint32_t>(std::stoul(args[3])) : 0;
         return ls::launch_app_with_language_override(args[2], "", args[1], cp, on_log, err) ? 0 : 1;
     }
+    if ((cmd == "--shim-launch" || cmd == "--shim-capture") && args.size() >= 3) {
+        std::string fwd_args;
+        for (size_t i = 3; i < args.size(); ++i) {
+            if (!fwd_args.empty()) fwd_args += " ";
+            fwd_args += args[i];
+        }
+        bool capture = (cmd == "--shim-capture");
+        if (!ls::launch_app_with_shim(args[2], fwd_args, args[1], capture, false, on_log, err)) {
+            std::cerr << "Shim launch failed: " << err << "\n";
+            return 1;
+        }
+        return 0;
+    }
+    if (cmd == "--build-mui" && args.size() >= 4) {
+        ls::MuiCompileStats st{};
+        if (!ls::compile_mui_from_ini(args[1], args[2], args[3], st, on_log, err)) {
+            std::cerr << "MUI compile failed: " << err << "\n";
+            return 1;
+        }
+        return 0;
+    }
     if (cmd == "--reclaim") {
         auto items = ls::audit_language_disk_usage(ls::detect_os_info(), ls::detect_office_audit());
         uint64_t freed = ls::reclaim_orphan_language_storage(items, on_log);
@@ -374,24 +483,28 @@ int run_cli(HINSTANCE hInstance, int argc, LPWSTR* argv) {
         return 0;
     }
 
-    std::cout << "LangSwitch v0.3.2 CLI Usage:\n"
-              << "  LangSwitch.exe                                  Launch native Win32 GUI\n"
-              << "  LangSwitch.exe --audit                          Audit OS, Single Language lock, Office & lpksetup\n"
-              << "  LangSwitch.exe --smoke-test                     Run non-destructive Win32 GUI, crypto & profile smoke suite\n"
-              << "  LangSwitch.exe --smoke-test-net                 Same as --smoke-test + live Microsoft FE3 CDN probe\n"
-              << "  LangSwitch.exe --download <bcp47>               Download CBS LP & LXP inline\n"
-              << "  LangSwitch.exe --apply <bcp47>                  Apply full-stack language switch\n"
-              << "  LangSwitch.exe --sync-uwp <bcp47>               Sync Inbox UWP app split language packs\n"
-              << "  LangSwitch.exe --boot-winre <bcp47>             Localize BootMgr & WinRE recovery\n"
-              << "  LangSwitch.exe --repair-lcu                     Trigger post-LCU mixed string repair\n"
-              << "  LangSwitch.exe --offline-wim <path> <tag> [cab] Pre-localize offline WIM or mounted drive\n"
-              << "  LangSwitch.exe --launch-app <tag> <exe> [cp]    Per-app language / legacy codepage launch\n"
-              << "  LangSwitch.exe --reclaim                        Audit & reclaim orphan language cache\n"
-              << "  LangSwitch.exe --repair-office-spellcheck       Fix broken Office proofing/spellcheck\n"
+    std::cout << "LangSwitch v0.4.0 CLI Usage:\n"
+              << "  LangSwitch.exe                                    Launch native Win32 GUI\n"
+              << "  LangSwitch.exe --audit                            Audit OS, Single Language lock, Office & lpksetup\n"
+              << "  LangSwitch.exe --smoke-test                       Run Win32 GUI, crypto, .mui & shim smoke suite\n"
+              << "  LangSwitch.exe --smoke-test-net                   Same as --smoke-test + live Microsoft FE3 CDN probe\n"
+              << "  LangSwitch.exe --screenshot <dir>                 Capture real Win32 GUI screenshots of all 5 tabs\n"
+              << "  LangSwitch.exe --download <bcp47>                 Download CBS LP & LXP inline\n"
+              << "  LangSwitch.exe --apply <bcp47>                    Apply full-stack language switch\n"
+              << "  LangSwitch.exe --sync-uwp <bcp47>                 Sync Inbox UWP app split language packs\n"
+              << "  LangSwitch.exe --boot-winre <bcp47>               Localize BootMgr & WinRE recovery\n"
+              << "  LangSwitch.exe --repair-lcu                       Trigger post-LCU mixed string repair\n"
+              << "  LangSwitch.exe --offline-wim <path> <tag> [cab]   Pre-localize offline WIM or mounted drive\n"
+              << "  LangSwitch.exe --launch-app <tag> <exe> [cp]      Per-app language / legacy codepage launch\n"
+              << "  LangSwitch.exe --shim-launch <ini> <exe> [args]   Tier-3 fallback: live .ini string shim\n"
+              << "  LangSwitch.exe --shim-capture <out.ini> <exe>     Record loaded strings/IDs into .ini template\n"
+              << "  LangSwitch.exe --build-mui <src> <ini> <out.mui>  Compile static .mui satellite from .ini (zero hooks)\n"
+              << "  LangSwitch.exe --reclaim                          Audit & reclaim orphan language cache\n"
+              << "  LangSwitch.exe --repair-office-spellcheck         Fix broken Office proofing/spellcheck\n"
               << "  LangSwitch.exe --export-kit <dir> / --import-kit <dir>\n"
               << "  LangSwitch.exe --register-shell / --unregister-shell\n"
-              << "  LangSwitch.exe --replace-lpksetup [--direct]    Hook (IFEO) or replace System32\\lpksetup.exe\n"
-              << "  LangSwitch.exe --restore-system-files           Restore original Windows lpksetup.exe\n";
+              << "  LangSwitch.exe --replace-lpksetup [--direct]      Hook (IFEO) or replace System32\\lpksetup.exe\n"
+              << "  LangSwitch.exe --restore-system-files             Restore original Windows lpksetup.exe\n";
     std::cout.flush();
     return 0;
 }

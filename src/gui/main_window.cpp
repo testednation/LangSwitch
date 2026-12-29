@@ -7,6 +7,7 @@
 #include "langswitch/net_fe3.hpp"
 #include "langswitch/office_c2r.hpp"
 #include "langswitch/os_detect.hpp"
+#include "langswitch/string_overlay.hpp"
 #include "langswitch/sys_replace.hpp"
 
 #include <commctrl.h>
@@ -82,6 +83,9 @@ enum ControlId : int {
     IDC_CMB_PROFILES     = 1069,
     IDC_BTN_APPLY_PROFILE = 1070,
     IDC_BTN_DEL_PROFILE  = 1071,
+    IDC_BTN_SHIM_LAUNCH  = 1072,
+    IDC_BTN_SHIM_CAPTURE = 1073,
+    IDC_BTN_BUILD_MUI    = 1074,
 
     IDC_EDIT_LOGS        = 1040,
     IDC_BTN_CLEAR_LOGS   = 1041,
@@ -190,6 +194,10 @@ struct AppState {
     HWND cmb_profiles = nullptr;
     HWND btn_apply_profile = nullptr;
     HWND btn_del_profile = nullptr;
+    HWND lbl_shim_fallback = nullptr;
+    HWND btn_shim_launch = nullptr;
+    HWND btn_shim_capture = nullptr;
+    HWND btn_build_mui = nullptr;
 
     // Tab 4: Logs
     HWND edit_logs = nullptr;
@@ -238,6 +246,21 @@ std::optional<std::string> open_file_dialog(HWND owner, const wchar_t* title, co
     ofn.lpstrTitle = title;
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
     if (!GetOpenFileNameW(&ofn)) return std::nullopt;
+    return wide_to_utf8(buf);
+}
+
+std::optional<std::string> save_file_dialog(HWND owner, const wchar_t* title, const wchar_t* filter, const wchar_t* def_ext) {
+    wchar_t buf[MAX_PATH]{};
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = filter;
+    ofn.lpstrFile = buf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrTitle = title;
+    ofn.lpstrDefExt = def_ext;
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    if (!GetSaveFileNameW(&ofn)) return std::nullopt;
     return wide_to_utf8(buf);
 }
 
@@ -591,6 +614,10 @@ void show_active_tab(AppState& st) {
     ShowWindow(st.cmb_profiles,      t3 ? SW_SHOW : SW_HIDE);
     ShowWindow(st.btn_apply_profile, t3 ? SW_SHOW : SW_HIDE);
     ShowWindow(st.btn_del_profile,   t3 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.lbl_shim_fallback, t3 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.btn_shim_launch,   t3 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.btn_shim_capture,  t3 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.btn_build_mui,     t3 ? SW_SHOW : SW_HIDE);
 
     ShowWindow(st.edit_logs,       t4 ? SW_SHOW : SW_HIDE);
     ShowWindow(st.btn_clear_logs,  t4 ? SW_SHOW : SW_HIDE);
@@ -698,6 +725,14 @@ void layout_controls(AppState& st, int w, int h) {
     MoveWindow(st.cmb_profiles,      ix, py5 + scale_dpi(2, st.dpi), prof_cmb_w, scale_dpi(180, st.dpi), TRUE);
     MoveWindow(st.btn_apply_profile, ix + prof_cmb_w + 10, py5, scale_dpi(135, st.dpi), btn_h, TRUE);
     MoveWindow(st.btn_del_profile,   ix + prof_cmb_w + scale_dpi(153, st.dpi), py5, scale_dpi(125, st.dpi), btn_h, TRUE);
+
+    // Row 5: Tier-3 Fallback (IAT Shim + .ini String Overlay + Static .mui Compiler)
+    int py6 = py5 + btn_h + scale_dpi(18, st.dpi);
+    MoveWindow(st.lbl_shim_fallback, ix, py6, iw, scale_dpi(20, st.dpi), TRUE);
+    int py7 = py6 + scale_dpi(24, st.dpi);
+    MoveWindow(st.btn_shim_launch,   ix,             py7, pw, btn_h, TRUE);
+    MoveWindow(st.btn_shim_capture,  ix + pw + 10,   py7, pw, btn_h, TRUE);
+    MoveWindow(st.btn_build_mui,     ix + (pw+10)*2, py7, pw, btn_h, TRUE);
 
     // Tab 4: Logs
     int log_h = std::max(scale_dpi(100, st.dpi), ih - btn_h - scale_dpi(10, st.dpi));
@@ -1160,6 +1195,19 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 WS_CHILD | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_DEL_PROFILE)), st->hinst, nullptr);
 
+            st->lbl_shim_fallback = CreateWindowExW(0, L"STATIC",
+                L"Tier-3 Fallback (IAT Shim && .ini String Overlay — works when official packs fail):",
+                WS_CHILD, 0, 0, 0, 0, hwnd, nullptr, st->hinst, nullptr);
+            st->btn_shim_launch = CreateWindowExW(0, L"BUTTON", L"Launch App w/ .ini Shim...",
+                WS_CHILD | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_SHIM_LAUNCH)), st->hinst, nullptr);
+            st->btn_shim_capture = CreateWindowExW(0, L"BUTTON", L"Capture Strings to .ini...",
+                WS_CHILD | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_SHIM_CAPTURE)), st->hinst, nullptr);
+            st->btn_build_mui = CreateWindowExW(0, L"BUTTON", L"Compile .mui from .ini...",
+                WS_CHILD | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_BUILD_MUI)), st->hinst, nullptr);
+
             // Tab 4: Logs
             st->edit_logs = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                 WS_CHILD | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
@@ -1190,6 +1238,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             set_font_all(hwnd, st->ui_font);
             SendMessageW(st->lbl_os, WM_SETFONT, reinterpret_cast<WPARAM>(st->bold_font), TRUE);
             SendMessageW(st->lbl_profiles, WM_SETFONT, reinterpret_cast<WPARAM>(st->bold_font), TRUE);
+            SendMessageW(st->lbl_shim_fallback, WM_SETFONT, reinterpret_cast<WPARAM>(st->bold_font), TRUE);
             SendMessageW(st->edit_logs, WM_SETFONT, reinterpret_cast<WPARAM>(st->mono_font), TRUE);
 
             populate_audit_and_rows(*st);
@@ -1216,6 +1265,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 set_font_all(hwnd, st->ui_font);
                 SendMessageW(st->lbl_os, WM_SETFONT, reinterpret_cast<WPARAM>(st->bold_font), TRUE);
                 SendMessageW(st->lbl_profiles, WM_SETFONT, reinterpret_cast<WPARAM>(st->bold_font), TRUE);
+                SendMessageW(st->lbl_shim_fallback, WM_SETFONT, reinterpret_cast<WPARAM>(st->bold_font), TRUE);
                 SendMessageW(st->edit_logs, WM_SETFONT, reinterpret_cast<WPARAM>(st->mono_font), TRUE);
                 const RECT* rc = reinterpret_cast<const RECT*>(lp);
                 SetWindowPos(hwnd, nullptr, rc->left, rc->top, rc->right - rc->left, rc->bottom - rc->top, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1539,6 +1589,58 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if (register_shell_context_menus(true,
                             [hwnd](const std::string& t, const std::string& m) { post_log(hwnd, t, m); }, err)) {
                         MessageBoxW(hwnd, L"Registered right-click/open shell integration for .cab, .mlc, and .langkit files.", L"LangSwitch", MB_ICONINFORMATION);
+                    }
+                } else if (id == IDC_BTN_SHIM_LAUNCH) {
+                    auto ini = open_file_dialog(hwnd, L"Select String Overlay .ini File",
+                        L"INI String Overlays (*.ini)\0*.ini\0All Files (*.*)\0*.*\0");
+                    if (!ini) return 0;
+                    auto exe = open_file_dialog(hwnd, L"Select Application (.exe) to Launch with .ini Shim",
+                        L"Applications (*.exe)\0*.exe\0All Files (*.*)\0*.*\0");
+                    if (!exe) return 0;
+                    std::string err;
+                    if (!launch_app_with_shim(*exe, "", *ini, false, false,
+                            [hwnd](const std::string& t, const std::string& m) { post_log(hwnd, t, m); }, err)) {
+                        MessageBoxW(hwnd, utf8_to_wide(err).c_str(), L"Shim Launch Failed", MB_ICONERROR);
+                    } else {
+                        post_log(hwnd, "SHIM", "Launched " + *exe + " with overlay " + *ini);
+                    }
+                } else if (id == IDC_BTN_SHIM_CAPTURE) {
+                    auto exe = open_file_dialog(hwnd, L"Select Application (.exe) to Capture UI Strings From",
+                        L"Applications (*.exe)\0*.exe\0All Files (*.*)\0*.*\0");
+                    if (!exe) return 0;
+                    auto out_ini = save_file_dialog(hwnd, L"Save Captured Strings Template (.ini)",
+                        L"INI String Overlays (*.ini)\0*.ini\0All Files (*.*)\0*.*\0", L"ini");
+                    if (!out_ini) return 0;
+                    std::string err;
+                    if (!launch_app_with_shim(*exe, "", *out_ini, true, false,
+                            [hwnd](const std::string& t, const std::string& m) { post_log(hwnd, t, m); }, err)) {
+                        MessageBoxW(hwnd, utf8_to_wide(err).c_str(), L"String Capture Failed", MB_ICONERROR);
+                    } else {
+                        MessageBoxW(hwnd,
+                            utf8_to_wide("Launched app in capture mode.\nClose the app when finished to flush captured strings to:\n" + *out_ini).c_str(),
+                            L"LangSwitch String Capture", MB_ICONINFORMATION);
+                    }
+                } else if (id == IDC_BTN_BUILD_MUI) {
+                    auto src = open_file_dialog(hwnd, L"Select Source .mui / .dll / .exe Resource Binary",
+                        L"Resource Binaries (*.mui;*.dll;*.exe)\0*.mui;*.dll;*.exe\0All Files (*.*)\0*.*\0");
+                    if (!src) return 0;
+                    auto ini = open_file_dialog(hwnd, L"Select String Overlay .ini File",
+                        L"INI String Overlays (*.ini)\0*.ini\0All Files (*.*)\0*.*\0");
+                    if (!ini) return 0;
+                    auto out = save_file_dialog(hwnd, L"Save Compiled Satellite .mui File",
+                        L"MUI Resource Files (*.mui)\0*.mui\0All Files (*.*)\0*.*\0", L"mui");
+                    if (!out) return 0;
+                    MuiCompileStats stats{};
+                    std::string err;
+                    if (compile_mui_from_ini(*src, *ini, *out, stats,
+                            [hwnd](const std::string& t, const std::string& m) { post_log(hwnd, t, m); }, err)) {
+                        std::string msg = "Compiled static .mui successfully!\n\nScanned blocks: " +
+                                          std::to_string(stats.blocks_scanned) +
+                                          "\nStrings replaced: " + std::to_string(stats.strings_replaced) +
+                                          "\nOutput: " + *out;
+                        MessageBoxW(hwnd, utf8_to_wide(msg).c_str(), L"Static .mui Compiler", MB_ICONINFORMATION);
+                    } else {
+                        MessageBoxW(hwnd, utf8_to_wide(err).c_str(), L"Static .mui Compile Failed", MB_ICONERROR);
                     }
                 } else if (id == IDC_BTN_SYS_IFEO || id == IDC_BTN_SYS_DIRECT || id == IDC_BTN_SYS_RESTORE) {
                     if (!st->os.is_elevated) {
@@ -1922,7 +2024,7 @@ bool run_gui_screenshots(HINSTANCE hInstance, const std::string& out_dir, std::s
     AppState state;
     state.hinst = hInstance;
     HWND hwnd = CreateWindowExW(
-        0, cls_name, L"LangSwitch v0.3.2 — Windows 8-11 & Office Language Manager",
+        0, cls_name, L"LangSwitch v0.4.0 — Windows 8-11 & Office Language Manager",
         WS_OVERLAPPEDWINDOW, 40, 40, 960, 650,
         nullptr, nullptr, hInstance, &state);
     if (!hwnd) {
