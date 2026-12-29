@@ -5,6 +5,10 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+if(MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
 # Portable core logic library (XML/SOAP/command/lpksetup parsers — testable on both Linux & Windows)
 add_library(langswitch_logic STATIC
     src/core/catalog.cpp
@@ -66,9 +70,6 @@ if(WIN32)
     )
 
     if(MSVC)
-        # Static CRT (/MT) for zero-dependency portable EXE
-        set_property(TARGET LangSwitch PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
-        set_property(TARGET langswitch_logic PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
         target_compile_options(LangSwitch PRIVATE /W4 /utf-8 /permissive-)
         target_link_options(LangSwitch PRIVATE /MANIFEST:NO)
     elseif(MINGW)
