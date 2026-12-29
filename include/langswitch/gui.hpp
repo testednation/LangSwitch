@@ -34,4 +34,7 @@ int run_main_window(HINSTANCE hInstance, int nCmdShow);
 // search filter, all 5 tabs, live i18n switching, DPI layout, and clean teardown.
 bool run_gui_smoke_test(HINSTANCE hInstance, std::string& report_out);
 
+// Launches the real Win32 GUI window, cycles all 5 tabs, and captures pure-GDI BMP screenshots.
+bool run_gui_screenshots(HINSTANCE hInstance, const std::string& out_dir, std::string& report_out);
+
 } // namespace ls::gui

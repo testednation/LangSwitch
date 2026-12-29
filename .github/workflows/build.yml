@@ -78,6 +78,39 @@ jobs:
         shell: pwsh
         run: pwsh -File scripts/smoke-test.ps1 -BinaryDir dist -IncludeNetwork
 
+      - name: Capture Real Win32 GUI Screenshots (All 5 Tabs)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force screenshots | Out-Null
+          $psi = New-Object System.Diagnostics.ProcessStartInfo
+          $psi.FileName = (Resolve-Path "dist/LangSwitch-x64.exe").Path
+          $psi.Arguments = "--screenshot `"$((Resolve-Path screenshots).Path)`""
+          $psi.UseShellExecute = $false
+          $psi.RedirectStandardOutput = $true
+          $psi.RedirectStandardError = $true
+          $p = [System.Diagnostics.Process]::Start($psi)
+          $out = $p.StandardOutput.ReadToEnd()
+          $err = $p.StandardError.ReadToEnd()
+          $p.WaitForExit(60000) | Out-Null
+          Write-Host $out
+          if ($err) { Write-Host $err -ForegroundColor Yellow }
+          if ($p.ExitCode -ne 0) { throw "Screenshot capture exited with $($p.ExitCode)" }
+          Add-Type -AssemblyName System.Drawing
+          Get-ChildItem screenshots/*.bmp | ForEach-Object {
+            $img = [System.Drawing.Image]::FromFile($_.FullName)
+            $png = [System.IO.Path]::ChangeExtension($_.FullName, ".png")
+            $img.Save($png, [System.Drawing.Imaging.ImageFormat]::Png)
+            $img.Dispose()
+            Remove-Item $_.FullName
+          }
+          Get-ChildItem screenshots/*.png | Format-Table Name, Length
+
+      - name: Upload Real Windows GUI Screenshots
+        uses: actions/upload-artifact@v7
+        with:
+          name: LangSwitch-GUI-Screenshots
+          path: screenshots/*.png
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [windows-build, windows-smoke]

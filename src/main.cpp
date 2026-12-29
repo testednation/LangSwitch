@@ -242,6 +242,14 @@ int run_cli(HINSTANCE hInstance, int argc, LPWSTR* argv) {
         return rc;
     }
 
+    if (cmd == "--screenshot" && args.size() >= 2) {
+        std::string rep;
+        bool ok = ls::gui::run_gui_screenshots(hInstance, args[1], rep);
+        std::cout << rep << "\n";
+        std::cout.flush();
+        return ok ? 0 : 1;
+    }
+
     if (cmd == "--audit" || cmd == "/audit") {
         auto os = ls::detect_os_info();
         auto off = ls::detect_office_audit();

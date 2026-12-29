@@ -616,6 +616,7 @@ void layout_controls(AppState& st, int w, int h) {
     const int list_h = std::max(scale_dpi(100, st.dpi), ih - search_h - btn_h - chk_area_h - scale_dpi(24, st.dpi));
     MoveWindow(st.edit_search, ix, iy, std::min(scale_dpi(340, st.dpi), iw), search_h, TRUE);
     MoveWindow(st.list_win, ix, iy + search_h + scale_dpi(6, st.dpi), iw, list_h, TRUE);
+    ListView_SetColumnWidth(st.list_win, 3, std::max(scale_dpi(200, st.dpi), iw - scale_dpi(455, st.dpi)));
 
     int cy = iy + search_h + list_h + scale_dpi(12, st.dpi);
     int col_w = iw / 3;
@@ -641,6 +642,7 @@ void layout_controls(AppState& st, int w, int h) {
     int off_list_h = std::max(scale_dpi(100, st.dpi), ih - btn_h - chk_h - scale_dpi(18, st.dpi));
     MoveWindow(st.chk_off_follow, ix, iy, iw, chk_h, TRUE);
     MoveWindow(st.list_office, ix, iy + chk_h + 6, iw, off_list_h, TRUE);
+    ListView_SetColumnWidth(st.list_office, 3, std::max(scale_dpi(200, st.dpi), iw - scale_dpi(470, st.dpi)));
     int oby = iy + chk_h + off_list_h + 12;
     MoveWindow(st.btn_off_full,   ix, oby, scale_dpi(165, st.dpi), btn_h, TRUE);
     MoveWindow(st.btn_off_proof,  ix + scale_dpi(173, st.dpi), oby, scale_dpi(175, st.dpi), btn_h, TRUE);
@@ -922,6 +924,16 @@ LRESULT handle_listview_customdraw(AppState& st, LPNMLVCUSTOMDRAW cd) {
                         DrawTextW(hdc, label.c_str(), -1, &bar, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                         return CDRF_SKIPDEFAULT;
                     }
+                    if (row.state == LangInstallState::Active) {
+                        cd->clrText = st.theme.accent;
+                        cd->clrTextBk = st.theme.surface;
+                        return CDRF_NEWFONT;
+                    }
+                    if (row.state == LangInstallState::Installed || row.state == LangInstallState::CachedVerified) {
+                        cd->clrText = st.theme.success;
+                        cd->clrTextBk = st.theme.surface;
+                        return CDRF_NEWFONT;
+                    }
                 }
             }
             cd->clrText = st.theme.text;
@@ -1157,6 +1169,13 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_GLOBAL_PROGRESS)), st->hinst, nullptr);
             SendMessageW(st->global_progress, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
 
+            if (st->theme.dark) {
+                SetWindowTheme(st->list_win, L"DarkMode_Explorer", nullptr);
+                SetWindowTheme(st->list_office, L"DarkMode_Explorer", nullptr);
+                SetWindowTheme(st->edit_search, L"DarkMode_CFD", nullptr);
+                SetWindowTheme(st->edit_logs, L"DarkMode_Explorer", nullptr);
+            }
+
             set_font_all(hwnd, st->ui_font);
             SendMessageW(st->lbl_os, WM_SETFONT, reinterpret_cast<WPARAM>(st->bold_font), TRUE);
             SendMessageW(st->lbl_profiles, WM_SETFONT, reinterpret_cast<WPARAM>(st->bold_font), TRUE);
@@ -1196,9 +1215,11 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_CTLCOLORBTN:
             if (st) {
                 HDC hdc = reinterpret_cast<HDC>(wp);
-                SetTextColor(hdc, st->theme.text);
-                SetBkColor(hdc, st->theme.bg);
-                return reinterpret_cast<LRESULT>(st->theme.bg_brush);
+                HWND ctrl = reinterpret_cast<HWND>(lp);
+                bool outer = (ctrl == st->lbl_os || ctrl == st->lbl_office || ctrl == st->global_status);
+                SetTextColor(hdc, (ctrl == st->lbl_office || ctrl == st->global_status) ? st->theme.muted_text : st->theme.text);
+                SetBkColor(hdc, outer ? st->theme.bg : st->theme.surface);
+                return reinterpret_cast<LRESULT>(outer ? st->theme.bg_brush : st->theme.surface_brush);
             }
             break;
 
@@ -1786,6 +1807,175 @@ bool run_gui_smoke_test(HINSTANCE hInstance, std::string& report_out) {
     }
     report_out = rep.str();
     return ok;
+}
+
+namespace {
+
+bool save_window_bmp(HWND hwnd, const std::filesystem::path& path) {
+    RECT wr{};
+    if (!GetWindowRect(hwnd, &wr)) return false;
+    const int w = wr.right - wr.left;
+    const int h = wr.bottom - wr.top;
+    if (w <= 0 || h <= 0) return false;
+
+    HDC screen_dc = GetDC(nullptr);
+    if (!screen_dc) return false;
+    HDC mem_dc = CreateCompatibleDC(screen_dc);
+    if (!mem_dc) {
+        ReleaseDC(nullptr, screen_dc);
+        return false;
+    }
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = h; // bottom-up 32-bit BGRA BMP
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = nullptr;
+    HBITMAP dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!dib || !bits) {
+        DeleteDC(mem_dc);
+        ReleaseDC(nullptr, screen_dc);
+        return false;
+    }
+
+    HGDIOBJ old = SelectObject(mem_dc, dib);
+    constexpr UINT kPwRenderFullContent = 0x00000002;
+    BOOL printed = PrintWindow(hwnd, mem_dc, kPwRenderFullContent);
+    if (!printed) {
+        printed = PrintWindow(hwnd, mem_dc, 0);
+    }
+    GdiFlush();
+
+    bool ok = false;
+    if (printed) {
+        const uint32_t pixel_bytes = static_cast<uint32_t>(w) * static_cast<uint32_t>(h) * 4u;
+        BITMAPFILEHEADER bfh{};
+        bfh.bfType = 0x4D42; // 'BM'
+        bfh.bfOffBits = sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER);
+        bfh.bfSize = bfh.bfOffBits + pixel_bytes;
+
+        std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+        if (ofs) {
+            ofs.write(reinterpret_cast<const char*>(&bfh), sizeof(bfh));
+            ofs.write(reinterpret_cast<const char*>(&bmi.bmiHeader), sizeof(bmi.bmiHeader));
+            ofs.write(reinterpret_cast<const char*>(bits), static_cast<std::streamsize>(pixel_bytes));
+            ok = ofs.good();
+        }
+    }
+
+    SelectObject(mem_dc, old);
+    DeleteObject(dib);
+    DeleteDC(mem_dc);
+    ReleaseDC(nullptr, screen_dc);
+    return ok;
+}
+
+} // namespace
+
+bool run_gui_screenshots(HINSTANCE hInstance, const std::string& out_dir, std::string& report_out) {
+    std::error_code ec;
+    std::filesystem::path dir(out_dir);
+    std::filesystem::create_directories(dir, ec);
+
+    HRESULT co_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES | ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES};
+    InitCommonControlsEx(&icc);
+    init_app_dark_mode_support();
+
+    HICON h_big = static_cast<HICON>(LoadImageW(
+        hInstance, MAKEINTRESOURCEW(101), IMAGE_ICON,
+        GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
+    HICON h_sm = static_cast<HICON>(LoadImageW(
+        hInstance, MAKEINTRESOURCEW(101), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
+
+    const wchar_t* cls_name = L"LangSwitchScreenshotWindow";
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = MainWndProc;
+    wc.hInstance = hInstance;
+    wc.hIcon = h_big;
+    wc.hIconSm = h_sm;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = cls_name;
+    if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        report_out = "FAIL: RegisterClassExW failed";
+        if (SUCCEEDED(co_hr)) CoUninitialize();
+        return false;
+    }
+
+    AppState state;
+    state.hinst = hInstance;
+    HWND hwnd = CreateWindowExW(
+        0, cls_name, L"LangSwitch v0.3.1 — Windows 8-11 & Office Language Manager",
+        WS_OVERLAPPEDWINDOW, 40, 40, 960, 650,
+        nullptr, nullptr, hInstance, &state);
+    if (!hwnd) {
+        report_out = "FAIL: CreateWindowExW failed";
+        if (SUCCEEDED(co_hr)) CoUninitialize();
+        return false;
+    }
+
+    auto pump_pending = []() {
+        MSG m{};
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+            if (m.message == WM_QUIT) break;
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    };
+
+    ShowWindow(hwnd, SW_SHOW);
+    UpdateWindow(hwnd);
+    pump_pending();
+
+    // Select fr-CA row on Tab 0 so selection state is visible in screenshot
+    if (ListView_GetItemCount(state.list_win) > 4) {
+        ListView_SetItemState(state.list_win, 4, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    }
+
+    const char* names[5] = {
+        "tab0_windows.bmp",
+        "tab1_office.bmp",
+        "tab2_offline_sys.bmp",
+        "tab3_power_tools.bmp",
+        "tab4_logs.bmp"
+    };
+
+    int saved = 0;
+    std::ostringstream rep;
+    for (int t = 0; t < 5; ++t) {
+        TabCtrl_SetCurSel(state.tab_ctrl, t);
+        state.active_tab = t;
+        show_active_tab(state);
+        RECT cr{};
+        GetClientRect(hwnd, &cr);
+        layout_controls(state, cr.right - cr.left, cr.bottom - cr.top);
+        RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+        pump_pending();
+        Sleep(80);
+        pump_pending();
+
+        std::filesystem::path out_file = dir / names[t];
+        if (save_window_bmp(hwnd, out_file)) {
+            ++saved;
+            rep << "Captured " << out_file.string() << "\n";
+        } else {
+            rep << "FAILED " << out_file.string() << "\n";
+        }
+    }
+
+    DestroyWindow(hwnd);
+    pump_pending();
+    UnregisterClassW(cls_name, hInstance);
+    if (SUCCEEDED(co_hr)) CoUninitialize();
+
+    report_out = rep.str() + "Captured " + std::to_string(saved) + "/5 screenshots.";
+    return saved == 5;
 }
 
 } // namespace ls::gui
