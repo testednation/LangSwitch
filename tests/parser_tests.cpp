@@ -18,7 +18,7 @@ int main() {
     assert(fr->lcid == 3084);
     assert(fr->office_culture == "fr-fr");
     assert(build_lxp_package_family_name("fr-CA") == "Microsoft.LanguageExperiencePackfr-CA_8wekyb3d8bbwe");
-    assert(build_displaycatalog_pfn_url("Microsoft.LanguageExperiencePackfr-CA_8wekyb3d8bbwe").find("value=PackageFamilyName") != std::string::npos);
+    assert(build_displaycatalog_pfn_url("Microsoft.LanguageExperiencePackfr-CA_8wekyb3d8bbwe").find("alternateId=PackageFamilyName") != std::string::npos);
 
     auto w81_x64 = find_win8_cbs_lp_url(OsFamily::Win81, Arch::X64, "fr-FR");
     auto w81_x86 = find_win8_cbs_lp_url(OsFamily::Win81, Arch::X86, "fr-FR");
@@ -63,6 +63,16 @@ int main() {
     assert(x86_revs.size() == 2 && x86_revs[0].update_id == "u1" && x86_revs[1].update_id == "u4");
     auto arm64_revs = parse_fe3_sync_revisions(sample_sync_resp, Arch::Arm64);
     assert(arm64_revs.size() == 2 && arm64_revs[1].update_id == "u2");
+
+    // Real two-section FE3 SyncUpdates Core + Extended fragment pairing
+    std::string paired_sync_resp =
+        "<NewUpdates><UpdateInfo><ID>42</ID><Xml>&lt;UpdateIdentity UpdateID=&quot;real-guid-1&quot; RevisionNumber=&quot;7&quot;/&gt;&lt;SecuredFragment/&gt;</Xml></UpdateInfo></NewUpdates>"
+        "<ExtendedUpdateInfo><Updates><Update><ID>42</ID><Xml>&lt;ExtendedProperties PackageIdentityName=&quot;Microsoft.LanguageExperiencePackfr-CA&quot;/&gt;"
+        "&lt;Files&gt;&lt;File FileName=&quot;Abm_block&quot; PatchingType=&quot;DynamicMetadata&quot;/&gt;"
+        "&lt;File FileName=&quot;opaque.appx&quot; InstallerSpecificIdentifier=&quot;Microsoft.LanguageExperiencePackfr-CA_26100.5.0.0_neutral__8wekyb3d8bbwe&quot; Digest=&quot;b64sha&quot; Size=&quot;54321&quot;/&gt;&lt;/Files&gt;</Xml></Update></Updates></ExtendedUpdateInfo>";
+    auto paired_revs = parse_fe3_sync_revisions(paired_sync_resp, Arch::X64);
+    assert(paired_revs.size() == 1 && paired_revs[0].update_id == "real-guid-1" && paired_revs[0].revision_number == "7");
+    assert(paired_revs[0].file_name == "Microsoft.LanguageExperiencePackfr-CA_26100.5.0.0_neutral__8wekyb3d8bbwe.appx");
 
     std::string sample_ext_resp =
         "<FileLocation><Url>http://tlu.dl.delivery.mp.microsoft.com/filestreamingservice/files/abc.appx?P1=1799001234&amp;P2=404&amp;P4=sig</Url>"

@@ -129,7 +129,8 @@ bool winhttp_request(const std::string& method,
 
     for (const auto& [k, v] : headers) {
         std::wstring hdr = utf8_to_wide(k + ": " + v + "\r\n");
-        WinHttpAddRequestHeaders(hRequest, hdr.c_str(), static_cast<DWORD>(hdr.size()), WINHTTP_ADDREQ_FLAG_ADD);
+        WinHttpAddRequestHeaders(hRequest, hdr.c_str(), static_cast<DWORD>(hdr.size()),
+                                 WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
     }
 
     BOOL sent = WinHttpSendRequest(
@@ -448,16 +449,36 @@ bool verify_file_authenticode(const std::string& file_path, std::string& error_o
 
 namespace {
 
-std::optional<std::string> extract_wu_category_from_json(const std::string& body) {
-    size_t pos = body.find("\"WuCategoryId\"");
+std::optional<std::string> extract_json_field_value(const std::string& body, const std::string& key) {
+    const std::string needle = "\"" + key + "\"";
+    size_t pos = body.find(needle);
     if (pos == std::string::npos) return std::nullopt;
-    pos = body.find(':', pos);
+    pos = body.find(':', pos + needle.size());
     if (pos == std::string::npos) return std::nullopt;
     size_t q1 = body.find('"', pos);
     if (q1 == std::string::npos) return std::nullopt;
     size_t q2 = body.find('"', q1 + 1);
     if (q2 == std::string::npos) return std::nullopt;
-    return body.substr(q1 + 1, q2 - q1 - 1);
+    std::string val = body.substr(q1 + 1, q2 - q1 - 1);
+    // Strip trailing backslash when extracted from escaped FulfillmentData JSON string
+    while (!val.empty() && val.back() == '\\') val.pop_back();
+    if (val.empty()) return std::nullopt;
+    return val;
+}
+
+std::optional<std::string> extract_wu_category_from_json(const std::string& body) {
+    return extract_json_field_value(body, "WuCategoryId");
+}
+
+std::optional<std::string> extract_xml_tag_simple(const std::string& xml, const std::string& tag) {
+    const std::string open = "<" + tag + ">";
+    const std::string close = "</" + tag + ">";
+    size_t a = xml.find(open);
+    if (a == std::string::npos) return std::nullopt;
+    a += open.size();
+    size_t b = xml.find(close, a);
+    if (b == std::string::npos) return std::nullopt;
+    return xml.substr(a, b - a);
 }
 
 // ABI-compatible wimgapi.dll dynamic loader typedefs (zero WDK/ADK header dependency)
@@ -478,26 +499,35 @@ std::optional<std::string> resolve_store_wu_category_id(const std::string& produ
     std::string body;
     uint32_t code = 0;
 
-    // Strategy 1: Direct lookup via Store ProductId
-    if (!product_id.empty()) {
+    auto lookup_by_product_id = [&](const std::string& pid) -> std::optional<std::string> {
+        if (pid.empty()) return std::nullopt;
         const std::string url =
-            "https://displaycatalog.mp.microsoft.com/v7.0/products?bigIds=" + product_id +
-            "&market=US&languages=en-us&MS-CV=DGU1mcuYo0WMMp+F.1";
+            "https://displaycatalog.mp.microsoft.com/v7.0/products/" + pid +
+            "?market=US&languages=en-US,en&fieldsTemplate=Details";
         if (winhttp_request("GET", url, "", {}, body, code, error_out)) {
             if (auto cat = extract_wu_category_from_json(body)) return cat;
         }
-    }
+        return std::nullopt;
+    };
 
-    // Strategy 2: Deterministic PackageFamilyName lookup (works for every Windows 10/11 LXP!)
+    // Strategy 1: Deterministic PackageFamilyName lookup -> WuCategoryId or ProductId -> Details
     if (!package_family_name.empty()) {
         const std::string pfn_url = build_displaycatalog_pfn_url(package_family_name);
         if (winhttp_request("GET", pfn_url, "", {}, body, code, error_out)) {
             if (auto cat = extract_wu_category_from_json(body)) return cat;
+            if (auto resolved_pid = extract_json_field_value(body, "ProductId")) {
+                if (auto cat = lookup_by_product_id(*resolved_pid)) return cat;
+            }
         }
     }
 
-    error_out = "Unable to resolve WuCategoryId via ProductId (" + product_id +
-                ") or PackageFamilyName (" + package_family_name + ")";
+    // Strategy 2: Direct lookup via Store ProductId
+    if (auto cat = lookup_by_product_id(product_id)) {
+        return cat;
+    }
+
+    error_out = "Unable to resolve WuCategoryId via PackageFamilyName (" + package_family_name +
+                ") or ProductId (" + product_id + "); last HTTP=" + std::to_string(code);
     return std::nullopt;
 }
 
@@ -511,7 +541,7 @@ bool resolve_fe3_lxp_downloads(const LanguageCatalogItem& lang,
     std::string wu_cat = lang.lxp_wu_category_id;
     if (wu_cat.empty()) {
         const std::string pfn = build_lxp_package_family_name(lang.bcp47);
-        if (on_log) on_log("FE3", "Resolving LXP " + lang.lxp_product_id + " / " + pfn + " -> WuCategoryId...");
+        if (on_log) on_log("FE3", "Resolving LXP " + pfn + " / " + lang.lxp_product_id + " -> WuCategoryId...");
         auto resolved = resolve_store_wu_category_id(lang.lxp_product_id, pfn, error_out);
         if (!resolved) return false;
         wu_cat = *resolved;
@@ -520,7 +550,8 @@ bool resolve_fe3_lxp_downloads(const LanguageCatalogItem& lang,
     const std::string created = iso8601_utc_offset_seconds(0);
     const std::string expires = iso8601_utc_offset_seconds(300);
     const std::vector<std::pair<std::string, std::string>> soap_hdrs = {
-        {"Content-Type", "application/soap+xml; charset=utf-8"}
+        {"Content-Type", "application/soap+xml; charset=utf-8"},
+        {"User-Agent", "Windows-Update-Agent/10.0.10011.16384 Client-Protocol/2.1"}
     };
 
     // Step 1: GetCookie
@@ -535,15 +566,21 @@ bool resolve_fe3_lxp_downloads(const LanguageCatalogItem& lang,
         error_out = "FE3 GetCookie returned no EncryptedData";
         return false;
     }
+    std::string cookie_exp = extract_xml_tag_simple(cookie_resp, "Expiration").value_or(expires);
 
     // Step 2: SyncUpdates
     if (on_log) on_log("FE3", "SyncUpdates for WuCategoryId " + wu_cat + " (" + arch_to_string(os.arch) + ")...");
     std::string sync_resp;
     if (!winhttp_request("POST", "https://fe3cr.delivery.mp.microsoft.com/ClientWebService/client.asmx",
-                         build_fe3_sync_updates_soap(*cookie, wu_cat, created, expires, os.build, os.arch),
+                         build_fe3_sync_updates_soap(*cookie, wu_cat, created, cookie_exp, os.build, os.arch),
                          soap_hdrs, sync_resp, code, error_out)) {
         return false;
     }
+    if (auto new_cookie_blk = extract_xml_tag_simple(sync_resp, "NewCookie")) {
+        if (auto nc = parse_fe3_cookie(*new_cookie_blk)) *cookie = *nc;
+        if (auto ne = extract_xml_tag_simple(*new_cookie_blk, "Expiration")) cookie_exp = *ne;
+    }
+
     auto revisions = parse_fe3_sync_revisions(sync_resp, os.arch);
     if (revisions.empty()) {
         error_out = "FE3 SyncUpdates returned 0 matching revisions for " + lang.bcp47;
@@ -554,14 +591,23 @@ bool resolve_fe3_lxp_downloads(const LanguageCatalogItem& lang,
     if (on_log) on_log("FE3", "GetExtendedUpdateInfo2 for " + std::to_string(revisions.size()) + " revision(s)...");
     std::string ext_resp;
     if (!winhttp_request("POST", "https://fe3cr.delivery.mp.microsoft.com/ClientWebService/client.asmx/secured",
-                         build_fe3_extended_info_soap(*cookie, revisions, created, expires),
+                         build_fe3_extended_info_soap(*cookie, revisions, created, cookie_exp),
                          soap_hdrs, ext_resp, code, error_out)) {
         return false;
     }
 
     files_out = parse_fe3_download_urls(ext_resp);
+    // Attach friendly package filenames by matching FileDigest back to SyncUpdates revision metadata
+    for (auto& dl : files_out) {
+        for (const auto& rev : revisions) {
+            if (!rev.sha256_b64.empty() && rev.sha256_b64 == dl.digest_b64 && !rev.file_name.empty()) {
+                dl.file_name = rev.file_name;
+                break;
+            }
+        }
+    }
     if (files_out.empty()) {
-        error_out = "FE3 GetExtendedUpdateInfo2 returned no FileLocation URLs";
+        error_out = "FE3 GetExtendedUpdateInfo2 returned 0 FileLocation URLs";
         return false;
     }
     return true;
