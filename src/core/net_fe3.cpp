@@ -596,16 +596,18 @@ bool resolve_fe3_lxp_downloads(const LanguageCatalogItem& lang,
         return false;
     }
 
-    files_out = parse_fe3_download_urls(ext_resp);
-    // Attach friendly package filenames by matching FileDigest back to SyncUpdates revision metadata
-    for (auto& dl : files_out) {
+    auto all_urls = parse_fe3_download_urls(ext_resp);
+    std::vector<Fe3DownloadFile> matched;
+    for (auto& dl : all_urls) {
         for (const auto& rev : revisions) {
             if (!rev.sha256_b64.empty() && rev.sha256_b64 == dl.digest_b64 && !rev.file_name.empty()) {
                 dl.file_name = rev.file_name;
+                matched.push_back(dl);
                 break;
             }
         }
     }
+    files_out = !matched.empty() ? std::move(matched) : std::move(all_urls);
     if (files_out.empty()) {
         error_out = "FE3 GetExtendedUpdateInfo2 returned 0 FileLocation URLs";
         return false;
