@@ -1922,7 +1922,7 @@ bool run_gui_screenshots(HINSTANCE hInstance, const std::string& out_dir, std::s
     AppState state;
     state.hinst = hInstance;
     HWND hwnd = CreateWindowExW(
-        0, cls_name, L"LangSwitch v0.3.1 — Windows 8-11 & Office Language Manager",
+        0, cls_name, L"LangSwitch v0.3.2 — Windows 8-11 & Office Language Manager",
         WS_OVERLAPPEDWINDOW, 40, 40, 960, 650,
         nullptr, nullptr, hInstance, &state);
     if (!hwnd) {

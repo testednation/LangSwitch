@@ -2,6 +2,16 @@
 
 **LangSwitch** is a modern, pure C/C++ Win32 successor to Vistalizator built for **Windows 8, 8.1, 10, 11** (including Single Language, Country-Specific, and Store-less LTSC editions) and **Microsoft Office** (Click-to-Run 2016–2024 / LTSC / Microsoft 365 + legacy MSI detection).
 
+![LangSwitch Windows Languages GUI](docs/screenshots/tab0_windows.png)
+
+<details>
+<summary>More real Windows GUI screenshots (Offline / System Replace & Power Tools / Profiles)</summary>
+
+![Offline & System File Replacement](docs/screenshots/tab2_offline_sys.png)
+![Power Tools & Split-Language Profiles](docs/screenshots/tab3_power_tools.png)
+
+</details>
+
 ## Key Features
 - **Pure Native C/C++20 + Win32 GUI:** Zero .NET, zero Electron, zero WebView2. Multi-resolution native app icon, adaptive Win10/11 Dark Mode, Win11 Mica backdrop, Per-Monitor DPI v2, live multi-language UI switcher (plus external `.ini` community translations), and graceful fallback on Windows 8/8.1 & WinPE.
 - **44-Language Catalog & Inline In-App Downloads:** Direct resumable `WinHTTP` downloads (`Range:` pause/resume) with `BCrypt` SHA-256 + `WinVerifyTrust` Authenticode verification and custom-drawn `NM_CUSTOMDRAW` progress bars inside `SysListView32`.
