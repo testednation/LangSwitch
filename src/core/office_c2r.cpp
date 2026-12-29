@@ -285,18 +285,51 @@ bool download_office_language_inline(const OfficeC2RInfo& office,
         return false;
     }
 
-    auto deltas = build_office_language_delta_files(office, lang.office_culture, lang.lcid, proofing_only);
+    OfficeC2RInfo active_office = office;
+    auto deltas = build_office_language_delta_files(active_office, lang.office_culture, lang.lcid, proofing_only);
     if (deltas.empty()) {
         error_out = "Failed to compute Office C2R delta files";
         return false;
     }
 
-    const std::filesystem::path root = std::filesystem::path(get_cache_root_dir()) / "Office" / office.version;
+    const std::filesystem::path root = std::filesystem::path(get_cache_root_dir()) / "Office" / active_office.version;
     cache_root_out = root.string();
 
+    // Smart Build Fast-Forward: if pinned v64_<ver>.cab is pruned from CDN (404), fetch unpinned v64.cab/v32.cab
+    // to discover the latest channel build and fast-forward + add language in one seamless step.
+    {
+        std::filesystem::path vcab_dest = root / "Office" / "Data" / deltas[0].relative_path;
+        auto probe = download_file_inline("OFFICE:" + lang.office_culture, deltas[0].url, vcab_dest.string(), ctrl, on_progress);
+        if (!probe.ok) {
+            const bool is_x86 = (_stricmp(active_office.platform.c_str(), "x86") == 0);
+            std::string base = active_office.cdn_base_url;
+            while (!base.empty() && base.back() == '/') base.pop_back();
+            std::string latest_cab_name = is_x86 ? "v32.cab" : "v64.cab";
+            std::string latest_url = base + "/office/data/" + latest_cab_name;
+            std::filesystem::path latest_dest = std::filesystem::temp_directory_path() / ("ls_" + latest_cab_name);
+            if (on_log) on_log("OFFICE", "Pinned build " + active_office.version + " unavailable on CDN; fast-forwarding via " + latest_cab_name + "...");
+            auto dl_latest = download_file_inline("OFFICE:" + lang.office_culture, latest_url, latest_dest.string(), ctrl, on_progress);
+            if (!dl_latest.ok) {
+                error_out = "Office CDN fast-forward failed: " + dl_latest.error;
+                return false;
+            }
+            std::string vd_xml, cab_err;
+            if (extract_text_file_from_cab(latest_dest.string(), "VersionDescriptor.xml", vd_xml, cab_err)) {
+                if (auto newest = parse_office_version_descriptor(vd_xml)) {
+                    if (on_log) on_log("OFFICE", "Fast-forwarding Office target build -> " + *newest);
+                    active_office.version = *newest;
+                    deltas = build_office_language_delta_files(active_office, lang.office_culture, lang.lcid, proofing_only);
+                    cache_root_out = (std::filesystem::path(get_cache_root_dir()) / "Office" / active_office.version).string();
+                }
+            }
+        }
+    }
+
+    const std::filesystem::path final_root(cache_root_out);
     for (size_t i = 0; i < deltas.size(); ++i) {
         const auto& d = deltas[i];
-        std::filesystem::path dest = root / "Office" / "Data" / d.relative_path;
+        std::filesystem::path dest = final_root / "Office" / "Data" / d.relative_path;
+        if (std::filesystem::exists(dest) && std::filesystem::file_size(dest) > 0) continue;
         if (on_log) on_log("OFFICE", "Inline download: " + d.file_name + " (" + d.url + ")");
 
         auto dl = download_file_inline("OFFICE:" + lang.office_culture, d.url, dest.string(), ctrl, on_progress);

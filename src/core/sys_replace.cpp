@@ -163,6 +163,9 @@ SystemIntegrationStatus inspect_system_integration() {
         if (compute_file_sha256_hex(st.system_lpksetup_path, sys_hash, err) &&
             compute_file_sha256_hex(get_self_exe_path(), self_hash, err)) {
             st.direct_replaced = (!sys_hash.empty() && sys_hash == self_hash);
+            if (!st.direct_replaced && !st.ifeo_active && !sys_hash.empty()) {
+                st.overwritten_by_wu = true;
+            }
         }
     }
 

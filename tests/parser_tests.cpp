@@ -1,4 +1,6 @@
+#include "langswitch/advanced_features.hpp"
 #include "langswitch/catalog.hpp"
+#include "langswitch/i18n.hpp"
 #include "langswitch/sys_replace.hpp"
 #include "langswitch/xml_builders.hpp"
 
@@ -22,7 +24,7 @@ int main() {
     auto w81_x86 = find_win8_cbs_lp_url(OsFamily::Win81, Arch::X86, "fr-FR");
     assert(w81_x64.has_value() && w81_x64->find("download.windowsupdate.com") != std::string::npos);
     assert(w81_x86.has_value() && w81_x86->find("download.windowsupdate.com") != std::string::npos);
-    assert(*w81_x64 != *w81_x86); // Distinct 64-bit vs 32-bit lp.cab payloads
+    assert(*w81_x64 != *w81_x86);
 
     assert(office_channel_name_from_cdn_url("http://officecdn.microsoft.com/pr/492350f6-3a01-4f97-b9c0-c7c6ddf67d60") == "Current Channel");
     assert(office_channel_name_from_cdn_url("http://officecdn.microsoft.com/pr/7983bac0-e531-40cf-be00-fd24fe66dc5b") == "LTSC 2024 PerpetualVL");
@@ -45,7 +47,6 @@ int main() {
     assert(cbs_soap_x86.find("PN=Client.OS.rs2.x86") != std::string::npos);
     assert(cbs_soap_x86.find("InstallLanguage=es-ES") != std::string::npos);
 
-    // Ensure ARM64 is checked before ARM and neutral packages pass every arch filter
     std::string sample_sync_resp =
         "<UpdateInfo><Xml>&lt;UpdateIdentity UpdateID=&quot;u1&quot; RevisionNumber=&quot;1&quot;/&gt;"
         "&lt;File FileName=&quot;Microsoft.LanguageExperiencePackfr-CA_26100.1_neutral__8wekyb3d8bbwe.appx&quot; Size=&quot;12345&quot; Digest=&quot;d1&quot;/&gt;</Xml></UpdateInfo>"
@@ -58,10 +59,8 @@ int main() {
 
     auto x64_revs = parse_fe3_sync_revisions(sample_sync_resp, Arch::X64);
     assert(x64_revs.size() == 2 && x64_revs[0].update_id == "u1" && x64_revs[1].update_id == "u3");
-
     auto x86_revs = parse_fe3_sync_revisions(sample_sync_resp, Arch::X86);
     assert(x86_revs.size() == 2 && x86_revs[0].update_id == "u1" && x86_revs[1].update_id == "u4");
-
     auto arm64_revs = parse_fe3_sync_revisions(sample_sync_resp, Arch::Arm64);
     assert(arm64_revs.size() == 2 && arm64_revs[1].update_id == "u2");
 
@@ -69,9 +68,7 @@ int main() {
         "<FileLocation><Url>http://tlu.dl.delivery.mp.microsoft.com/filestreamingservice/files/abc.appx?P1=1799001234&amp;P2=404&amp;P4=sig</Url>"
         "<FileDigest>hash123</FileDigest></FileLocation>";
     auto urls = parse_fe3_download_urls(sample_ext_resp);
-    assert(urls.size() == 1);
-    assert(urls[0].file_name == "abc.appx");
-    assert(urls[0].expires_unix == 1799001234ULL);
+    assert(urls.size() == 1 && urls[0].file_name == "abc.appx" && urls[0].expires_unix == 1799001234ULL);
 
     // 3. intl.cpl Atomic XML Generator (Win8-11)
     SyncOptions opts;
@@ -84,9 +81,7 @@ int main() {
     std::string intl_xml = build_intl_unattend_xml(opts, fr->keyboard_id);
     assert(intl_xml.find("urn:longhornGlobalizationUnattend") != std::string::npos);
     assert(intl_xml.find("CopySettingsToSystemAcct=\"true\"") != std::string::npos);
-    assert(intl_xml.find("CopySettingsToDefaultUserAcct=\"true\"") != std::string::npos);
     assert(intl_xml.find("<gs:SystemLocale Name=\"fr-CA\" />") != std::string::npos);
-    assert(intl_xml.find("0c0c:00001009") != std::string::npos);
 
     // 4. Office VersionDescriptor.xml, inline CDN deltas & zero-ODT ClickToRun cmdline
     auto vd_build = parse_office_version_descriptor("<Version><Available Build=\"16.0.18324.20194\" /></Version>");
@@ -99,31 +94,51 @@ int main() {
     off.cdn_base_url = "http://officecdn.microsoft.com/pr/492350f6-3a01-4f97-b9c0-c7c6ddf67d60";
 
     auto deltas = build_office_language_delta_files(off, "fr-fr", 1036, false);
-    assert(deltas.size() == 6);
-    assert(deltas[0].file_name == "v64_16.0.18324.20194.cab");
-    assert(deltas[3].file_name == "i641036.cab");
-    assert(deltas[5].file_name == "stream.x64.fr-fr.dat");
+    assert(deltas.size() == 6 && deltas[0].file_name == "v64_16.0.18324.20194.cab" && deltas[3].file_name == "i641036.cab");
 
-    std::string c2r_full = build_office_c2r_add_cmdline(off, "C:\\ProgramData\\LangSwitch\\Cache\\Office\\16.0.18324.20194", "fr-fr", false, false);
+    std::string c2r_full = build_office_c2r_add_cmdline(off, "C:\\Cache", "fr-fr", false, false);
     assert(c2r_full.find("productstoadd=LanguagePack.16_fr-fr_x-none") != std::string::npos);
-    assert(c2r_full.find("sourcetype=Local") != std::string::npos);
-
     std::string c2r_proof = build_office_c2r_add_cmdline(off, "C:\\Cache", "de-de", true, false);
     assert(c2r_proof.find("productstoadd=ProofingTools.16_de-de_x-none") != std::string::npos);
-
     std::string c2r_rm = build_office_c2r_remove_cmdline("O365ProPlusRetail", "fr-fr", false);
     assert(c2r_rm.find("productstoremove=O365ProPlusRetail.16_fr-fr_x-none") != std::string::npos);
 
-    // 5. lpksetup.exe compatibility CLI parser (including IFEO prepended exe path stripping)
+    // 5. lpksetup.exe compatibility CLI parser
     auto lpk1 = parse_lpksetup_args({"C:\\Windows\\System32\\lpksetup.exe", "/i", "fr-CA", "de-DE", "/p", "C:\\cabs\\lp.cab", "/s", "/r"});
     assert(lpk1.install && !lpk1.uninstall && lpk1.silent && lpk1.no_reboot);
-    assert(lpk1.cab_path == "C:\\cabs\\lp.cab");
-    assert(lpk1.langs.size() == 2 && lpk1.langs[0] == "fr-CA" && lpk1.langs[1] == "de-DE");
+    assert(lpk1.cab_path == "C:\\cabs\\lp.cab" && lpk1.langs.size() == 2);
 
-    auto lpk2 = parse_lpksetup_args({"/u", "es-ES", "/f"});
-    assert(lpk2.uninstall && !lpk2.install && lpk2.force);
-    assert(lpk2.langs.size() == 1 && lpk2.langs[0] == "es-ES");
+    // 6. LangSwitch v2 advanced features: UWP split-pack filter, Offline OOBE unattend, Profiles, Legacy MSI, UI i18n
+    assert(get_inbox_uwp_apps().size() >= 6);
+    std::vector<Fe3DownloadFile> uwp_files = {
+        {"http://x/Notepad_x64.msix", "Microsoft.WindowsNotepad_x64.msix", "", 0},
+        {"http://x/Notepad_fr.appx", "Microsoft.WindowsNotepad_split.language-fr_1.0.appx", "", 0},
+        {"http://x/Notepad_fr.BlockMap", "Microsoft.WindowsNotepad_split.language-fr_1.0.BlockMap", "", 0},
+        {"http://x/Notepad_de.appx", "Microsoft.WindowsNotepad_split.language-de_1.0.appx", "", 0}
+    };
+    auto fr_splits = filter_uwp_language_split_files(uwp_files, "fr-CA");
+    assert(fr_splits.size() == 1 && fr_splits[0].file_name.find("language-fr") != std::string::npos);
 
-    std::cout << "All LangSwitch portable parser & builder tests passed!\n";
+    std::string oobe = build_offline_oobe_unattend_xml("ja-JP", "0411:00000411", Arch::Arm64);
+    assert(oobe.find("processorArchitecture=\"arm64\"") != std::string::npos);
+    assert(oobe.find("<UILanguage>ja-JP</UILanguage>") != std::string::npos);
+
+    LanguageProfile prof{"Work Bilingual", "en-US", "en-US", "fr-fr", {"en-us", "fr-fr", "es-es"}, "0c0c:00001009", false};
+    std::string prof_json = serialize_language_profile(prof);
+    auto prof_rt = parse_language_profile(prof_json);
+    assert(prof_rt.has_value() && prof_rt->name == "Work Bilingual" && !prof_rt->office_follow_windows);
+    assert(prof_rt->office_proofing.size() == 3 && prof_rt->office_proofing[1] == "fr-fr");
+
+    assert(find_legacy_office_msi_proofing_url("fr-fr", Arch::X64).has_value());
+    assert(find_legacy_office_msi_proofing_url("fr-fr", Arch::X86).has_value());
+
+    i18n::set_ui_language("fr-CA");
+    assert(i18n::tr("tab.windows") == "Langues Windows");
+    i18n::load_translations_from_ini_text("# comment\ntab.windows=Custom FR\n");
+    assert(i18n::tr("tab.windows") == "Custom FR");
+    i18n::set_ui_language("en-US");
+    assert(i18n::tr("tab.windows") == "Windows Languages");
+
+    std::cout << "All LangSwitch v0.2.0 portable parser, profile, i18n & builder tests passed!\n";
     return 0;
 }

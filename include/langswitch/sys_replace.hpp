@@ -17,6 +17,7 @@ struct SystemIntegrationStatus {
     bool ifeo_active = false;
     std::string ifeo_target;
     bool direct_replaced = false;
+    bool overwritten_by_wu = false; // True if backup exists, IFEO is off, and System32\lpksetup.exe was reverted by Windows Update
     bool backup_exists = false;
     std::string backup_path;
     std::string backup_sha256;

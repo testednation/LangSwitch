@@ -1,4 +1,4 @@
-name: Build LangSwitch (x64 & x86)
+name: Build & Release LangSwitch (x64, x86, ARM64)
 
 on:
   push:
@@ -7,6 +7,9 @@ on:
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   windows-build:
@@ -18,9 +21,18 @@ jobs:
           - arch: x64
             cmake_arch: x64
             exe_name: LangSwitch-x64.exe
+            run_tests: true
+            upload_stub: false
           - arch: x86
             cmake_arch: Win32
             exe_name: LangSwitch-x86.exe
+            run_tests: true
+            upload_stub: true
+          - arch: arm64
+            cmake_arch: ARM64
+            exe_name: LangSwitch-arm64.exe
+            run_tests: false
+            upload_stub: false
 
     steps:
       - uses: actions/checkout@v7
@@ -32,10 +44,43 @@ jobs:
         run: cmake --build build --config Release
 
       - name: Run Unit Tests
+        if: matrix.run_tests
         run: ctest --test-dir build -C Release --output-on-failure
 
-      - name: Upload Artifact (${{ matrix.exe_name }})
+      - name: Stage Artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item "build/Release/${{ matrix.exe_name }}" dist/
+          if ("${{ matrix.upload_stub }}" -eq "true") {
+            Copy-Item "build/Release/LangSwitch.exe" dist/
+          }
+
+      - name: Upload Artifact (${{ matrix.arch }})
         uses: actions/upload-artifact@v7
         with:
           name: LangSwitch-${{ matrix.arch }}
-          path: build/Release/${{ matrix.exe_name }}
+          path: dist/*.exe
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: windows-build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download All Build Artifacts
+        uses: actions/download-artifact@v7
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-files
+        run: sha256sum LangSwitch*.exe > SHA256SUMS.txt && cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" release-files/* \
+            --title "LangSwitch ${GITHUB_REF_NAME}" \
+            --notes "Automated release of LangSwitch (x64, x86, ARM64 + universal LangSwitch.exe launcher) with SHA256SUMS.txt."
