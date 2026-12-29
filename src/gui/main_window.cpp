@@ -10,7 +10,10 @@
 #include "langswitch/sys_replace.hpp"
 
 #include <commctrl.h>
+#include <commdlg.h>
+#include <objbase.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <uxtheme.h>
 
 #include <algorithm>
@@ -21,6 +24,7 @@
 #include <fstream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -61,6 +65,7 @@ enum ControlId : int {
 
     IDC_BTN_OPEN_CACHE   = 1030,
     IDC_BTN_EXPORT_KIT   = 1031,
+    IDC_BTN_IMPORT_KIT   = 1035,
     IDC_BTN_SYS_IFEO     = 1032,
     IDC_BTN_SYS_DIRECT   = 1033,
     IDC_BTN_SYS_RESTORE  = 1034,
@@ -71,6 +76,12 @@ enum ControlId : int {
     IDC_BTN_RECLAIM      = 1063,
     IDC_BTN_SHELL_REG    = 1064,
     IDC_BTN_SAVE_PROFILE = 1065,
+    IDC_BTN_OFFLINE_WIM  = 1066,
+    IDC_CMB_CODEPAGE     = 1067,
+    IDC_BTN_LAUNCH_APP   = 1068,
+    IDC_CMB_PROFILES     = 1069,
+    IDC_BTN_APPLY_PROFILE = 1070,
+    IDC_BTN_DEL_PROFILE  = 1071,
 
     IDC_EDIT_LOGS        = 1040,
     IDC_BTN_CLEAR_LOGS   = 1041,
@@ -94,6 +105,21 @@ struct OfficeLangRow {
     bool downloading = false;
     int percent = 0;
     std::string status_text = "Available on Office CDN";
+};
+
+struct CodepageChoice {
+    const wchar_t* label;
+    uint32_t codepage;
+};
+
+constexpr CodepageChoice kCodepages[] = {
+    {L"Codepage: Default (Unicode)", 0},
+    {L"CP 932 — Shift-JIS (Japanese)", 932},
+    {L"CP 936 — GBK (Simplified CN)", 936},
+    {L"CP 949 — Korean", 949},
+    {L"CP 950 — Big5 (Traditional TW)", 950},
+    {L"CP 1251 — Cyrillic", 1251},
+    {L"CP 1252 — Western European", 1252},
 };
 
 struct AppState {
@@ -143,6 +169,7 @@ struct AppState {
     HWND lbl_cache_info = nullptr;
     HWND btn_open_cache = nullptr;
     HWND btn_export_kit = nullptr;
+    HWND btn_import_kit = nullptr;
     HWND lbl_sys_status = nullptr;
     HWND btn_sys_ifeo = nullptr;
     HWND btn_sys_direct = nullptr;
@@ -156,6 +183,13 @@ struct AppState {
     HWND btn_reclaim = nullptr;
     HWND btn_shell_reg = nullptr;
     HWND btn_save_profile = nullptr;
+    HWND btn_offline_wim = nullptr;
+    HWND cmb_codepage = nullptr;
+    HWND btn_launch_app = nullptr;
+    HWND lbl_profiles = nullptr;
+    HWND cmb_profiles = nullptr;
+    HWND btn_apply_profile = nullptr;
+    HWND btn_del_profile = nullptr;
 
     // Tab 4: Logs
     HWND edit_logs = nullptr;
@@ -169,6 +203,7 @@ struct AppState {
     std::vector<WinLangRow> win_rows;
     std::vector<size_t> visible_win_indices;
     std::vector<OfficeLangRow> office_rows;
+    std::vector<LanguageProfile> saved_profiles;
 
     // Active background worker state
     std::mutex worker_mu;
@@ -177,6 +212,34 @@ struct AppState {
     std::atomic<bool> apply_cancel{false};
     std::vector<std::thread> workers;
 };
+
+std::optional<std::string> browse_folder_dialog(HWND owner, const wchar_t* title) {
+    BROWSEINFOW bi{};
+    bi.hwndOwner = owner;
+    bi.lpszTitle = title;
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_USENEWUI;
+    PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
+    if (!pidl) return std::nullopt;
+    wchar_t path[MAX_PATH]{};
+    bool ok = (SHGetPathFromIDListW(pidl, path) == TRUE);
+    CoTaskMemFree(pidl);
+    if (!ok || path[0] == L'\0') return std::nullopt;
+    return wide_to_utf8(path);
+}
+
+std::optional<std::string> open_file_dialog(HWND owner, const wchar_t* title, const wchar_t* filter) {
+    wchar_t buf[MAX_PATH]{};
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = filter;
+    ofn.lpstrFile = buf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrTitle = title;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+    if (!GetOpenFileNameW(&ofn)) return std::nullopt;
+    return wide_to_utf8(buf);
+}
 
 void post_log(HWND hwnd, const std::string& tag, const std::string& msg) {
     if (!hwnd || !IsWindow(hwnd)) return;
@@ -354,11 +417,29 @@ void populate_audit_and_rows(AppState& st) {
     }
     SetWindowTextW(st.lbl_sys_status, utf8_to_wide(sys_ss.str()).c_str());
 
-    auto profiles = list_saved_profiles();
+    st.saved_profiles = list_saved_profiles();
+    if (st.cmb_profiles) {
+        SendMessageW(st.cmb_profiles, CB_RESETCONTENT, 0, 0);
+        if (st.saved_profiles.empty()) {
+            SendMessageW(st.cmb_profiles, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"(No saved profiles yet)"));
+            SendMessageW(st.cmb_profiles, CB_SETCURSEL, 0, 0);
+            EnableWindow(st.btn_apply_profile, FALSE);
+            EnableWindow(st.btn_del_profile, FALSE);
+        } else {
+            for (const auto& p : st.saved_profiles) {
+                std::string label = p.name + "  [Win: " + p.win_bcp47 +
+                                    (p.office_ui.empty() ? "" : (" | Office: " + p.office_ui)) + "]";
+                SendMessageW(st.cmb_profiles, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(utf8_to_wide(label).c_str()));
+            }
+            SendMessageW(st.cmb_profiles, CB_SETCURSEL, 0, 0);
+            EnableWindow(st.btn_apply_profile, TRUE);
+            EnableWindow(st.btn_del_profile, TRUE);
+        }
+    }
+
     std::ostringstream p_ss;
-    p_ss << "Power Tools & Split-Language Profiles (Saved profiles: " << profiles.size() << ")\r\n"
-         << "Run Store-free Inbox UWP split language sync, BootMgr/WinRE pre-boot localization, "
-         << "Post-LCU mixed-string repair, orphan storage reclaimer, or register .cab/.mlc/.langkit shell menus.";
+    p_ss << "Power Tools, Offline WIM Pre-Localizer, Per-App Launcher & Profiles (Saved: " << st.saved_profiles.size() << ")\r\n"
+         << "All operations use the language selected on Tab 1 (or active Windows UI language if none is selected).";
     SetWindowTextW(st.lbl_power_info, utf8_to_wide(p_ss.str()).c_str());
 }
 
@@ -479,18 +560,26 @@ void show_active_tab(AppState& st) {
     ShowWindow(st.lbl_cache_info,  t2 ? SW_SHOW : SW_HIDE);
     ShowWindow(st.btn_open_cache,  t2 ? SW_SHOW : SW_HIDE);
     ShowWindow(st.btn_export_kit,  t2 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.btn_import_kit,  t2 ? SW_SHOW : SW_HIDE);
     ShowWindow(st.lbl_sys_status,  t2 ? SW_SHOW : SW_HIDE);
     ShowWindow(st.btn_sys_ifeo,    t2 ? SW_SHOW : SW_HIDE);
     ShowWindow(st.btn_sys_direct,  t2 ? SW_SHOW : SW_HIDE);
     ShowWindow(st.btn_sys_restore, t2 ? SW_SHOW : SW_HIDE);
 
-    ShowWindow(st.lbl_power_info,  t3 ? SW_SHOW : SW_HIDE);
-    ShowWindow(st.btn_sync_uwp,    t3 ? SW_SHOW : SW_HIDE);
-    ShowWindow(st.btn_boot_winre,  t3 ? SW_SHOW : SW_HIDE);
-    ShowWindow(st.btn_lcu_repair,  t3 ? SW_SHOW : SW_HIDE);
-    ShowWindow(st.btn_reclaim,     t3 ? SW_SHOW : SW_HIDE);
-    ShowWindow(st.btn_shell_reg,   t3 ? SW_SHOW : SW_HIDE);
-    ShowWindow(st.btn_save_profile,t3 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.lbl_power_info,    t3 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.btn_sync_uwp,      t3 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.btn_boot_winre,    t3 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.btn_lcu_repair,    t3 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.btn_reclaim,       t3 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.btn_shell_reg,     t3 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.btn_save_profile,  t3 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.btn_offline_wim,   t3 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.cmb_codepage,      t3 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.btn_launch_app,    t3 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.lbl_profiles,      t3 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.cmb_profiles,      t3 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.btn_apply_profile, t3 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.btn_del_profile,   t3 ? SW_SHOW : SW_HIDE);
 
     ShowWindow(st.edit_logs,       t4 ? SW_SHOW : SW_HIDE);
     ShowWindow(st.btn_clear_logs,  t4 ? SW_SHOW : SW_HIDE);
@@ -560,8 +649,9 @@ void layout_controls(AppState& st, int w, int h) {
 
     // Tab 2: Offline & System File Replacement
     MoveWindow(st.lbl_cache_info, ix, iy, iw, scale_dpi(66, st.dpi), TRUE);
-    MoveWindow(st.btn_open_cache, ix, iy + scale_dpi(72, st.dpi), scale_dpi(160, st.dpi), btn_h, TRUE);
-    MoveWindow(st.btn_export_kit, ix + scale_dpi(168, st.dpi), iy + scale_dpi(72, st.dpi), scale_dpi(180, st.dpi), btn_h, TRUE);
+    MoveWindow(st.btn_open_cache, ix, iy + scale_dpi(72, st.dpi), scale_dpi(155, st.dpi), btn_h, TRUE);
+    MoveWindow(st.btn_export_kit, ix + scale_dpi(163, st.dpi), iy + scale_dpi(72, st.dpi), scale_dpi(195, st.dpi), btn_h, TRUE);
+    MoveWindow(st.btn_import_kit, ix + scale_dpi(366, st.dpi), iy + scale_dpi(72, st.dpi), scale_dpi(195, st.dpi), btn_h, TRUE);
 
     int sy = iy + scale_dpi(120, st.dpi);
     MoveWindow(st.lbl_sys_status,  ix, sy, iw, scale_dpi(72, st.dpi), TRUE);
@@ -570,9 +660,11 @@ void layout_controls(AppState& st, int w, int h) {
     MoveWindow(st.btn_sys_restore, ix + scale_dpi(501, st.dpi), sy + scale_dpi(78, st.dpi), scale_dpi(180, st.dpi), btn_h, TRUE);
 
     // Tab 3: Power Tools & Profiles
-    MoveWindow(st.lbl_power_info, ix, iy, iw, scale_dpi(54, st.dpi), TRUE);
-    int py1 = iy + scale_dpi(66, st.dpi);
+    MoveWindow(st.lbl_power_info, ix, iy, iw, scale_dpi(48, st.dpi), TRUE);
+    int py1 = iy + scale_dpi(58, st.dpi);
     int py2 = py1 + btn_h + scale_dpi(10, st.dpi);
+    int py3 = py2 + btn_h + scale_dpi(16, st.dpi);
+    int py4 = py3 + btn_h + scale_dpi(22, st.dpi);
     int pw = scale_dpi(225, st.dpi);
     MoveWindow(st.btn_sync_uwp,    ix,             py1, pw, btn_h, TRUE);
     MoveWindow(st.btn_boot_winre,  ix + pw + 10,   py1, pw, btn_h, TRUE);
@@ -580,6 +672,19 @@ void layout_controls(AppState& st, int w, int h) {
     MoveWindow(st.btn_reclaim,     ix,             py2, pw, btn_h, TRUE);
     MoveWindow(st.btn_save_profile,ix + pw + 10,   py2, pw, btn_h, TRUE);
     MoveWindow(st.btn_shell_reg,   ix + (pw+10)*2, py2, pw, btn_h, TRUE);
+
+    // Row 3: Offline WIM/Drive Pre-Localizer + Per-App Legacy Codepage Launcher
+    MoveWindow(st.btn_offline_wim, ix,             py3, pw, btn_h, TRUE);
+    MoveWindow(st.cmb_codepage,    ix + pw + 10,   py3 + scale_dpi(2, st.dpi), pw, scale_dpi(180, st.dpi), TRUE);
+    MoveWindow(st.btn_launch_app,  ix + (pw+10)*2, py3, pw, btn_h, TRUE);
+
+    // Row 4: Interactive Split-Language Profile Switcher & Deleter
+    MoveWindow(st.lbl_profiles,      ix, py4, iw, scale_dpi(20, st.dpi), TRUE);
+    int py5 = py4 + scale_dpi(24, st.dpi);
+    int prof_cmb_w = std::max(scale_dpi(260, st.dpi), iw - scale_dpi(290, st.dpi));
+    MoveWindow(st.cmb_profiles,      ix, py5 + scale_dpi(2, st.dpi), prof_cmb_w, scale_dpi(180, st.dpi), TRUE);
+    MoveWindow(st.btn_apply_profile, ix + prof_cmb_w + 10, py5, scale_dpi(135, st.dpi), btn_h, TRUE);
+    MoveWindow(st.btn_del_profile,   ix + prof_cmb_w + scale_dpi(153, st.dpi), py5, scale_dpi(125, st.dpi), btn_h, TRUE);
 
     // Tab 4: Logs
     int log_h = std::max(scale_dpi(100, st.dpi), ih - btn_h - scale_dpi(10, st.dpi));
@@ -967,9 +1072,12 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             st->btn_open_cache = CreateWindowExW(0, L"BUTTON", L"Open Cache Folder",
                 WS_CHILD | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_OPEN_CACHE)), st->hinst, nullptr);
-            st->btn_export_kit = CreateWindowExW(0, L"BUTTON", L"Write .langkit Manifest",
+            st->btn_export_kit = CreateWindowExW(0, L"BUTTON", L"Export .langkit Bundle...",
                 WS_CHILD | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_EXPORT_KIT)), st->hinst, nullptr);
+            st->btn_import_kit = CreateWindowExW(0, L"BUTTON", L"Import .langkit Bundle...",
+                WS_CHILD | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_IMPORT_KIT)), st->hinst, nullptr);
 
             st->lbl_sys_status = CreateWindowExW(0, L"STATIC", L"", WS_CHILD, 0, 0, 0, 0, hwnd, nullptr, st->hinst, nullptr);
             st->btn_sys_ifeo = CreateWindowExW(0, L"BUTTON", L"Replace lpksetup (IFEO Hook - Safe)",
@@ -1003,6 +1111,32 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 WS_CHILD | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_SHELL_REG)), st->hinst, nullptr);
 
+            st->btn_offline_wim = CreateWindowExW(0, L"BUTTON", L"Pre-Localize WIM / Drive...",
+                WS_CHILD | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_OFFLINE_WIM)), st->hinst, nullptr);
+            st->cmb_codepage = CreateWindowExW(0, L"COMBOBOX", L"",
+                WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CMB_CODEPAGE)), st->hinst, nullptr);
+            for (const auto& cp : kCodepages) {
+                SendMessageW(st->cmb_codepage, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(cp.label));
+            }
+            SendMessageW(st->cmb_codepage, CB_SETCURSEL, 0, 0);
+            st->btn_launch_app = CreateWindowExW(0, L"BUTTON", L"Launch App w/ Locale...",
+                WS_CHILD | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_LAUNCH_APP)), st->hinst, nullptr);
+
+            st->lbl_profiles = CreateWindowExW(0, L"STATIC", L"Saved Split-Language Profiles:",
+                WS_CHILD, 0, 0, 0, 0, hwnd, nullptr, st->hinst, nullptr);
+            st->cmb_profiles = CreateWindowExW(0, L"COMBOBOX", L"",
+                WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CMB_PROFILES)), st->hinst, nullptr);
+            st->btn_apply_profile = CreateWindowExW(0, L"BUTTON", L"Apply Profile",
+                WS_CHILD | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_APPLY_PROFILE)), st->hinst, nullptr);
+            st->btn_del_profile = CreateWindowExW(0, L"BUTTON", L"Delete Profile",
+                WS_CHILD | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_DEL_PROFILE)), st->hinst, nullptr);
+
             // Tab 4: Logs
             st->edit_logs = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
                 WS_CHILD | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
@@ -1025,6 +1159,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
             set_font_all(hwnd, st->ui_font);
             SendMessageW(st->lbl_os, WM_SETFONT, reinterpret_cast<WPARAM>(st->bold_font), TRUE);
+            SendMessageW(st->lbl_profiles, WM_SETFONT, reinterpret_cast<WPARAM>(st->bold_font), TRUE);
             SendMessageW(st->edit_logs, WM_SETFONT, reinterpret_cast<WPARAM>(st->mono_font), TRUE);
 
             populate_audit_and_rows(*st);
@@ -1050,6 +1185,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 create_fonts(*st);
                 set_font_all(hwnd, st->ui_font);
                 SendMessageW(st->lbl_os, WM_SETFONT, reinterpret_cast<WPARAM>(st->bold_font), TRUE);
+                SendMessageW(st->lbl_profiles, WM_SETFONT, reinterpret_cast<WPARAM>(st->bold_font), TRUE);
                 SendMessageW(st->edit_logs, WM_SETFONT, reinterpret_cast<WPARAM>(st->mono_font), TRUE);
                 const RECT* rc = reinterpret_cast<const RECT*>(lp);
                 SetWindowPos(hwnd, nullptr, rc->left, rc->top, rc->right - rc->left, rc->bottom - rc->top, SWP_NOZORDER | SWP_NOACTIVATE);
@@ -1156,11 +1292,49 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 } else if (id == IDC_BTN_OPEN_CACHE) {
                     ShellExecuteW(hwnd, L"open", utf8_to_wide(get_cache_root_dir()).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                 } else if (id == IDC_BTN_EXPORT_KIT) {
-                    std::string snap, err;
-                    if (save_preflight_snapshot(st->os, st->office, snap, err)) {
-                        post_log(hwnd, "KIT", "Exported manifest snapshot: " + snap);
-                        MessageBoxW(hwnd, utf8_to_wide("Saved .langkit manifest snapshot:\n" + snap).c_str(),
-                                    L"LangSwitch", MB_ICONINFORMATION);
+                    auto dest = browse_folder_dialog(hwnd, L"Select Destination Folder for Portable .langkit Bundle");
+                    if (dest) {
+                        OsInfo os_copy = st->os;
+                        OfficeAudit off_copy = st->office;
+                        std::string dest_dir = *dest;
+                        post_log(hwnd, "KIT", "Exporting SHA-256 verified .langkit bundle to " + dest_dir + "...");
+                        st->workers.emplace_back([hwnd, dest_dir, os_copy, off_copy]() {
+                            std::string err;
+                            bool ok = export_langkit_bundle(dest_dir, os_copy, off_copy,
+                                [hwnd](const std::string& t, const std::string& m) { post_log(hwnd, t, m); }, err);
+                            ProgressEvent ev;
+                            ev.tag = "GLOBAL";
+                            ev.stage = "KIT";
+                            ev.done = true;
+                            ev.failed = !ok;
+                            ev.percent = ok ? 100 : 0;
+                            ev.message = ok
+                                ? ("Exported SHA-256 verified .langkit bundle to " + dest_dir)
+                                : ("Export .langkit failed: " + err);
+                            post_progress(hwnd, ev);
+                        });
+                    }
+                } else if (id == IDC_BTN_IMPORT_KIT) {
+                    auto src = browse_folder_dialog(hwnd, L"Select Portable .langkit Bundle Folder to Verify & Import");
+                    if (src) {
+                        std::string kit_dir = *src;
+                        post_log(hwnd, "KIT", "Verifying SHA-256 digests and importing .langkit from " + kit_dir + "...");
+                        st->workers.emplace_back([hwnd, kit_dir]() {
+                            std::string err;
+                            bool ok = import_langkit_bundle(kit_dir,
+                                [hwnd](const std::string& t, const std::string& m) { post_log(hwnd, t, m); }, err);
+                            ProgressEvent ev;
+                            ev.tag = "GLOBAL";
+                            ev.stage = "KIT";
+                            ev.done = true;
+                            ev.failed = !ok;
+                            ev.percent = ok ? 100 : 0;
+                            ev.message = ok
+                                ? ("Verified & imported .langkit bundle from " + kit_dir)
+                                : ("Import .langkit failed: " + err);
+                            post_progress(hwnd, ev);
+                            if (ok) PostMessageW(hwnd, WM_LS_REFRESH, 0, 0);
+                        });
                     }
                 } else if (id == IDC_BTN_SYNC_UWP) {
                     int idx = selected_win_row_index(*st);
@@ -1206,6 +1380,127 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         post_log(hwnd, "PROFILE", "Saved split-language profile: " + path);
                         populate_audit_and_rows(*st);
                         MessageBoxW(hwnd, utf8_to_wide("Saved profile:\n" + path).c_str(), L"LangSwitch", MB_ICONINFORMATION);
+                    }
+                } else if (id == IDC_BTN_OFFLINE_WIM) {
+                    if (!st->os.is_elevated) {
+                        int res = MessageBoxW(hwnd,
+                            L"Servicing an offline WIM/ESD image or secondary Windows partition requires Administrator privileges.\n\nRelaunch LangSwitch elevated now?",
+                            L"Elevation Required", MB_YESNO | MB_ICONQUESTION);
+                        if (res == IDYES && relaunch_elevated()) PostQuitMessage(0);
+                        return 0;
+                    }
+                    int mode = MessageBoxW(hwnd,
+                        L"Choose offline Windows target:\n\nYES = Select a Windows image file (install.wim / install.esd)\nNO = Select a mounted offline Windows drive folder (e.g. E:\\)\nCANCEL = Abort",
+                        L"Offline WIM / Drive Pre-Localizer", MB_YESNOCANCEL | MB_ICONQUESTION);
+                    if (mode == IDCANCEL) return 0;
+
+                    std::optional<std::string> target;
+                    if (mode == IDYES) {
+                        target = open_file_dialog(hwnd, L"Select install.wim or install.esd",
+                            L"Windows Images (*.wim;*.esd)\0*.wim;*.esd\0All Files (*.*)\0*.*\0");
+                    } else {
+                        target = browse_folder_dialog(hwnd, L"Select Offline Windows Partition Root (e.g. E:\\)");
+                    }
+                    if (!target) return 0;
+
+                    auto cab = open_file_dialog(hwnd,
+                        L"Select Optional Language Pack .cab (or Cancel to inject OOBE unattend.xml only)",
+                        L"Language Pack CAB (*.cab)\0*.cab\0All Files (*.*)\0*.*\0");
+                    int idx = selected_win_row_index(*st);
+                    std::string tag = (idx >= 0) ? st->win_rows[idx].item.bcp47 : st->os.active_ui_lang;
+                    std::string target_str = *target;
+                    std::string cab_str = cab.value_or("");
+
+                    st->apply_cancel.store(false);
+                    post_log(hwnd, "OFFLINE", "Starting offline pre-localization for " + tag + " on " + target_str);
+                    st->workers.emplace_back([st, hwnd, target_str, tag, cab_str]() {
+                        std::string err;
+                        bool ok = service_offline_wim_or_drive(
+                            target_str, 1, tag, cab_str, st->apply_cancel,
+                            [hwnd](const ProgressEvent& ev) { post_progress(hwnd, ev); },
+                            [hwnd](const std::string& t, const std::string& m) { post_log(hwnd, t, m); }, err);
+                        ProgressEvent ev;
+                        ev.tag = "GLOBAL";
+                        ev.stage = "OFFLINE";
+                        ev.done = true;
+                        ev.failed = !ok;
+                        ev.percent = ok ? 100 : 0;
+                        ev.message = ok
+                            ? ("Offline pre-localization complete for " + tag + " -> " + target_str)
+                            : ("Offline servicing failed: " + err);
+                        post_progress(hwnd, ev);
+                    });
+                } else if (id == IDC_BTN_LAUNCH_APP) {
+                    auto exe = open_file_dialog(hwnd, L"Select Application (.exe) to Launch with Locale Override",
+                        L"Applications (*.exe)\0*.exe\0All Files (*.*)\0*.*\0");
+                    if (exe) {
+                        int idx = selected_win_row_index(*st);
+                        std::string tag = (idx >= 0) ? st->win_rows[idx].item.bcp47 : st->os.active_ui_lang;
+                        int cp_idx = static_cast<int>(SendMessageW(st->cmb_codepage, CB_GETCURSEL, 0, 0));
+                        uint32_t cp = (cp_idx >= 0 && static_cast<size_t>(cp_idx) < (sizeof(kCodepages) / sizeof(kCodepages[0])))
+                                          ? kCodepages[cp_idx].codepage : 0;
+                        std::string err;
+                        if (!launch_app_with_language_override(*exe, "", tag, cp,
+                                [hwnd](const std::string& t, const std::string& m) { post_log(hwnd, t, m); }, err)) {
+                            MessageBoxW(hwnd, utf8_to_wide(err).c_str(), L"App Launch Failed", MB_ICONERROR);
+                        }
+                    }
+                } else if (id == IDC_BTN_APPLY_PROFILE) {
+                    int idx = static_cast<int>(SendMessageW(st->cmb_profiles, CB_GETCURSEL, 0, 0));
+                    if (idx < 0 || static_cast<size_t>(idx) >= st->saved_profiles.size()) return 0;
+                    if (!st->os.is_elevated) {
+                        int res = MessageBoxW(hwnd,
+                            L"Applying a Split-Language Profile requires Administrator privileges.\n\nRelaunch LangSwitch elevated now?",
+                            L"Elevation Required", MB_YESNO | MB_ICONQUESTION);
+                        if (res == IDYES && relaunch_elevated()) PostQuitMessage(0);
+                        return 0;
+                    }
+                    const auto prof = st->saved_profiles[idx];
+                    SyncOptions opts;
+                    opts.target_bcp47 = prof.win_bcp47;
+                    opts.fallback_bcp47 = st->os.active_ui_lang;
+                    opts.copy_to_welcome_screen = true;
+                    opts.copy_to_new_users = true;
+                    opts.set_system_locale = !prof.system_locale.empty();
+                    opts.sync_office_ui = !prof.office_ui.empty();
+
+                    st->apply_cancel.store(false);
+                    OsInfo os_copy = st->os;
+                    OfficeAudit off_copy = st->office;
+                    post_log(hwnd, "PROFILE", "Applying profile '" + prof.name + "' (Windows=" + prof.win_bcp47 + ", Office=" + prof.office_ui + ")...");
+                    st->workers.emplace_back([st, hwnd, prof, opts, os_copy, off_copy]() {
+                        std::string err;
+                        bool ok = execute_full_language_switch(
+                            opts, os_copy, off_copy, st->apply_cancel,
+                            [hwnd](const ProgressEvent& ev) { post_progress(hwnd, ev); },
+                            [hwnd](const std::string& t, const std::string& m) { post_log(hwnd, t, m); }, err);
+                        if (ok && !prof.office_ui.empty()) {
+                            std::string oerr;
+                            set_office_language_preferences(prof.office_ui, prof.office_follow_windows, oerr);
+                        }
+                        ProgressEvent ev;
+                        ev.tag = "GLOBAL";
+                        ev.stage = "APPLY";
+                        ev.done = true;
+                        ev.failed = !ok;
+                        ev.percent = ok ? 100 : 0;
+                        ev.message = ok
+                            ? ("Applied profile '" + prof.name + "'. Sign out or reboot to finish.")
+                            : ("Profile apply failed: " + err);
+                        post_progress(hwnd, ev);
+                        PostMessageW(hwnd, WM_LS_REFRESH, 0, 0);
+                    });
+                } else if (id == IDC_BTN_DEL_PROFILE) {
+                    int idx = static_cast<int>(SendMessageW(st->cmb_profiles, CB_GETCURSEL, 0, 0));
+                    if (idx >= 0 && static_cast<size_t>(idx) < st->saved_profiles.size()) {
+                        const std::string name = st->saved_profiles[idx].name;
+                        std::string err;
+                        if (delete_language_profile(name, err)) {
+                            post_log(hwnd, "PROFILE", "Deleted saved profile: " + name);
+                            populate_audit_and_rows(*st);
+                        } else {
+                            MessageBoxW(hwnd, utf8_to_wide(err).c_str(), L"Delete Profile Failed", MB_ICONERROR);
+                        }
                     }
                 } else if (id == IDC_BTN_SHELL_REG) {
                     std::string err;
@@ -1327,6 +1622,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 } // namespace
 
 int run_main_window(HINSTANCE hInstance, int nCmdShow) {
+    HRESULT co_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES | ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);
     init_app_dark_mode_support();
@@ -1335,9 +1631,18 @@ int run_main_window(HINSTANCE hInstance, int nCmdShow) {
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = MainWndProc;
     wc.hInstance = hInstance;
+    wc.hIcon = static_cast<HICON>(LoadImageW(
+        hInstance, MAKEINTRESOURCEW(101), IMAGE_ICON,
+        GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
+    wc.hIconSm = static_cast<HICON>(LoadImageW(
+        hInstance, MAKEINTRESOURCEW(101), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = L"LangSwitchMainWindow";
-    if (!RegisterClassExW(&wc)) return 1;
+    if (!RegisterClassExW(&wc)) {
+        if (SUCCEEDED(co_hr)) CoUninitialize();
+        return 1;
+    }
 
     AppState state;
     state.hinst = hInstance;
@@ -1349,7 +1654,10 @@ int run_main_window(HINSTANCE hInstance, int nCmdShow) {
         WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT, CW_USEDEFAULT, 920, 620,
         nullptr, nullptr, hInstance, &state);
-    if (!hwnd) return 1;
+    if (!hwnd) {
+        if (SUCCEEDED(co_hr)) CoUninitialize();
+        return 1;
+    }
 
     ShowWindow(hwnd, nCmdShow);
     UpdateWindow(hwnd);
@@ -1359,6 +1667,7 @@ int run_main_window(HINSTANCE hInstance, int nCmdShow) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    if (SUCCEEDED(co_hr)) CoUninitialize();
     return static_cast<int>(msg.wParam);
 }
 

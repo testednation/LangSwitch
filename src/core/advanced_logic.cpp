@@ -158,6 +158,44 @@ std::optional<LanguageProfile> parse_language_profile(const std::string& json) {
     return p;
 }
 
+std::string serialize_langkit_manifest(const std::string& os_build,
+                                       const std::string& arch,
+                                       const std::string& office_ver,
+                                       const std::vector<LangkitFileEntry>& files) {
+    std::ostringstream os;
+    os << "{\n"
+       << "  \"format\": \"langkit-v2\",\n"
+       << "  \"os_build\": \"" << json_escape(os_build) << "\",\n"
+       << "  \"arch\": \"" << json_escape(arch) << "\",\n"
+       << "  \"office_version\": \"" << json_escape(office_ver) << "\",\n"
+       << "  \"files\": [\n";
+    for (size_t i = 0; i < files.size(); ++i) {
+        os << "    {\"path\": \"" << json_escape(files[i].rel_path)
+           << "\", \"sha256\": \"" << json_escape(files[i].sha256_hex) << "\"}"
+           << (i + 1 < files.size() ? "," : "") << "\n";
+    }
+    os << "  ]\n}\n";
+    return os.str();
+}
+
+std::vector<LangkitFileEntry> parse_langkit_manifest_files(const std::string& json) {
+    std::vector<LangkitFileEntry> out;
+    size_t pos = json.find("\"files\"");
+    if (pos == std::string::npos) return out;
+    while ((pos = json.find('{', pos)) != std::string::npos) {
+        size_t end = json.find('}', pos);
+        if (end == std::string::npos) break;
+        std::string obj = json.substr(pos, end - pos + 1);
+        auto rel = extract_json_str(obj, "path");
+        auto sha = extract_json_str(obj, "sha256");
+        if (rel && sha && !rel->empty() && !sha->empty()) {
+            out.push_back({*rel, *sha});
+        }
+        pos = end + 1;
+    }
+    return out;
+}
+
 std::optional<std::string> find_legacy_office_msi_proofing_url(const std::string& culture, Arch arch) {
     // Official Microsoft Download Center direct links for Office 2016 MSI Proofing Tools
     const std::string c = to_lower(culture);

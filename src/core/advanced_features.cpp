@@ -333,6 +333,16 @@ bool save_language_profile(const LanguageProfile& p, std::string& path_out, std:
     return true;
 }
 
+bool delete_language_profile(const std::string& name, std::string& error_out) {
+    std::filesystem::path f = get_profiles_dir() / (sanitize_filename(name) + ".json");
+    std::error_code ec;
+    if (!std::filesystem::remove(f, ec)) {
+        error_out = "Unable to remove profile: " + f.string();
+        return false;
+    }
+    return true;
+}
+
 // 7. Orphan Language & Disk Space Reclaimer
 std::vector<StorageAuditItem> audit_language_disk_usage(const OsInfo& os, const OfficeAudit& office) {
     std::vector<StorageAuditItem> items;
@@ -454,7 +464,7 @@ bool install_legacy_office_msi_proofing(const std::string& culture,
     return true;
 }
 
-// 9. Portable .langkit USB Bundle Exporter / Importer
+// 9. Portable .langkit USB Bundle Exporter / Importer with per-file SHA-256 verification
 bool export_langkit_bundle(const std::string& dest_dir,
                            const OsInfo& os,
                            const OfficeAudit& office,
@@ -471,26 +481,63 @@ bool export_langkit_bundle(const std::string& dest_dir,
         return false;
     }
 
+    std::vector<LangkitFileEntry> entries;
+    for (const auto& f : std::filesystem::recursive_directory_iterator(dst / "Cache", ec)) {
+        if (!f.is_regular_file(ec)) continue;
+        std::string sha, herr;
+        if (compute_file_sha256_hex(f.path().string(), sha, herr)) {
+            std::string rel = std::filesystem::relative(f.path(), dst / "Cache", ec).generic_string();
+            entries.push_back({rel, sha});
+        }
+    }
+
+    std::string build_str = std::to_string(os.major) + "." + std::to_string(os.minor) + "." +
+                            std::to_string(os.build) + "." + std::to_string(os.ubr);
     std::ofstream mf(dst / "langkit.manifest.json", std::ios::binary | std::ios::trunc);
-    mf << "{\n"
-       << "  \"format\": \"langkit-v1\",\n"
-       << "  \"os_build\": \"" << os.major << "." << os.minor << "." << os.build << "." << os.ubr << "\",\n"
-       << "  \"arch\": \"" << arch_to_string(os.arch) << "\",\n"
-       << "  \"office_version\": \"" << office.c2r.version << "\"\n"
-       << "}\n";
-    if (on_log) on_log("KIT", "Exported portable .langkit bundle to " + dst.string());
+    mf << serialize_langkit_manifest(build_str, arch_to_string(os.arch), office.c2r.version, entries);
+    if (on_log) {
+        on_log("KIT", "Exported verified .langkit bundle (" + std::to_string(entries.size()) +
+                      " SHA-256 file entries) to " + dst.string());
+    }
     return true;
 }
 
 bool import_langkit_bundle(const std::string& kit_dir,
                            const LogCallback& on_log,
                            std::string& error_out) {
-    std::filesystem::path src = std::filesystem::path(kit_dir) / "Cache";
+    std::filesystem::path kit(kit_dir);
+    std::filesystem::path src = kit / "Cache";
     std::error_code ec;
     if (!std::filesystem::exists(src, ec)) {
         error_out = "Invalid .langkit folder (missing Cache\\ subdirectory): " + kit_dir;
         return false;
     }
+
+    // Verify per-file SHA-256 hashes if langkit.manifest.json includes file digests
+    std::filesystem::path mf_path = kit / "langkit.manifest.json";
+    if (std::filesystem::exists(mf_path, ec)) {
+        std::ifstream ifs(mf_path, std::ios::binary);
+        std::ostringstream ss;
+        ss << ifs.rdbuf();
+        auto expected = parse_langkit_manifest_files(ss.str());
+        for (const auto& entry : expected) {
+            std::filesystem::path fp = src / entry.rel_path;
+            if (!std::filesystem::exists(fp, ec)) {
+                error_out = "Tampered/incomplete .langkit — missing file: " + entry.rel_path;
+                return false;
+            }
+            std::string actual_sha, herr;
+            if (!compute_file_sha256_hex(fp.string(), actual_sha, herr) ||
+                _stricmp(actual_sha.c_str(), entry.sha256_hex.c_str()) != 0) {
+                error_out = "SHA-256 mismatch on .langkit file: " + entry.rel_path;
+                return false;
+            }
+        }
+        if (on_log && !expected.empty()) {
+            on_log("VERIFY", "Verified SHA-256 for all " + std::to_string(expected.size()) + " .langkit payload(s).");
+        }
+    }
+
     std::filesystem::copy(src, get_cache_root_dir(),
                           std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing, ec);
     if (ec) {

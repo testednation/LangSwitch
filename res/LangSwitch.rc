@@ -1,11 +1,14 @@
 #include <winver.h>
 
+// Application Icon (IDI_APPICON = 101)
+101 ICON "LangSwitch.ico"
+
 // Application Manifest (RT_MANIFEST = 24, CREATEPROCESS_MANIFEST_RESOURCE_ID = 1)
 1 24 "app.manifest"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,1,0,0
- PRODUCTVERSION 0,1,0,0
+ FILEVERSION 0,3,0,0
+ PRODUCTVERSION 0,3,0,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -18,11 +21,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "LangSwitch Project"
             VALUE "FileDescription", "LangSwitch — Windows 8-11 & Office Language Manager"
-            VALUE "FileVersion", "0.1.0.0"
+            VALUE "FileVersion", "0.3.0.0"
             VALUE "InternalName", "LangSwitch"
             VALUE "OriginalFilename", "LangSwitch.exe"
             VALUE "ProductName", "LangSwitch"
-            VALUE "ProductVersion", "0.1.0.0"
+            VALUE "ProductVersion", "0.3.0.0"
         END
     END
     BLOCK "VarFileInfo"

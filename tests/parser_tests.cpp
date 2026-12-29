@@ -139,6 +139,26 @@ int main() {
     i18n::set_ui_language("en-US");
     assert(i18n::tr("tab.windows") == "Windows Languages");
 
-    std::cout << "All LangSwitch v0.2.0 portable parser, profile, i18n & builder tests passed!\n";
+    // 7. v0.3.0: Expanded 44-language catalog & verified .langkit SHA-256 manifest serialization
+    assert(get_language_catalog().size() >= 40);
+    auto sk = find_language_by_tag("sk-SK");
+    assert(sk.has_value() && sk->lcid == 1051);
+    auto id_lang = find_language_by_tag("id-ID");
+    assert(id_lang.has_value() && id_lang->office_culture == "id-id");
+
+    std::vector<LangkitFileEntry> kit_files = {
+        {"LXP/fr-CA/pack.appx", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"},
+        {"CBS/fr-CA/lp.cab", "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"}
+    };
+    std::string kit_json = serialize_langkit_manifest("10.0.26100.1", "x64", "16.0.18324.20194", kit_files);
+    assert(kit_json.find("\"format\": \"langkit-v2\"") != std::string::npos);
+    auto parsed_kit = parse_langkit_manifest_files(kit_json);
+    assert(parsed_kit.size() == 2);
+    assert(parsed_kit[0].rel_path == "LXP/fr-CA/pack.appx");
+    assert(parsed_kit[0].sha256_hex == kit_files[0].sha256_hex);
+    assert(parsed_kit[1].rel_path == "CBS/fr-CA/lp.cab");
+    assert(parsed_kit[1].sha256_hex == kit_files[1].sha256_hex);
+
+    std::cout << "All LangSwitch v0.3.0 portable parser, catalog, .langkit, profile & i18n tests passed!\n";
     return 0;
 }
