@@ -169,6 +169,6 @@ int main() {
     assert(parsed_kit[1].rel_path == "CBS/fr-CA/lp.cab");
     assert(parsed_kit[1].sha256_hex == kit_files[1].sha256_hex);
 
-    std::cout << "All LangSwitch v0.3.0 portable parser, catalog, .langkit, profile & i18n tests passed!\n";
+    std::cout << "All LangSwitch v0.3.1 portable parser, catalog, .langkit, profile & i18n tests passed!\n";
     return 0;
 }

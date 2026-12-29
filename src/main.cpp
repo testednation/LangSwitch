@@ -92,7 +92,7 @@ int run_smoke_suite(HINSTANCE hInstance, bool include_network) {
         if (!ok) ++failures;
     };
 
-    std::cout << "=== LangSwitch v0.3.0 Windows Smoke Test ===\n";
+    std::cout << "=== LangSwitch v0.3.1 Windows Smoke Test ===\n";
 
     // 1. OS, Office & System File Integration audit
     auto os = ls::detect_os_info();
@@ -127,11 +127,11 @@ int run_smoke_suite(HINSTANCE hInstance, bool include_network) {
         std::filesystem::create_directories(payload.parent_path(), ec);
         {
             std::ofstream ofs(payload, std::ios::binary | std::ios::trunc);
-            ofs << "LangSwitch-v0.3.0-smoke";
+            ofs << "LangSwitch-v0.3.1-smoke";
         }
         std::string sha, sha_err;
         bool sha_ok = ls::compute_file_sha256_hex(payload.string(), sha, sha_err);
-        // Expected SHA-256("LangSwitch-v0.3.0-smoke") verified by BCrypt CNG
+        // Expected SHA-256("LangSwitch-v0.3.1-smoke") verified by BCrypt CNG
         check("BCrypt SHA-256", sha_ok && sha.size() == 64, sha_ok ? sha : sha_err);
 
         if (sha_ok) {
@@ -147,7 +147,7 @@ int run_smoke_suite(HINSTANCE hInstance, bool include_network) {
             // Corrupt 1 byte and verify tamper rejection
             {
                 std::ofstream ofs(payload, std::ios::binary | std::ios::trunc);
-                ofs << "LangSwitch-v0.3.0-TAMPER";
+                ofs << "LangSwitch-v0.3.1-TAMPER";
             }
             std::string tamper_err;
             bool tamper_rejected = !ls::import_langkit_bundle(kit_dir.string(), nullptr, tamper_err) &&
@@ -246,7 +246,7 @@ int run_cli(HINSTANCE hInstance, int argc, LPWSTR* argv) {
         auto os = ls::detect_os_info();
         auto off = ls::detect_office_audit();
         auto sys = ls::inspect_system_integration();
-        std::cout << "=== LangSwitch v0.3.0 System Audit ===\n"
+        std::cout << "=== LangSwitch v0.3.1 System Audit ===\n"
                   << "Build: "
 #if defined(_M_ARM64) || defined(__aarch64__)
                   << "ARM64\n"
@@ -366,7 +366,7 @@ int run_cli(HINSTANCE hInstance, int argc, LPWSTR* argv) {
         return 0;
     }
 
-    std::cout << "LangSwitch v0.3.0 CLI Usage:\n"
+    std::cout << "LangSwitch v0.3.1 CLI Usage:\n"
               << "  LangSwitch.exe                                  Launch native Win32 GUI\n"
               << "  LangSwitch.exe --audit                          Audit OS, Single Language lock, Office & lpksetup\n"
               << "  LangSwitch.exe --smoke-test                     Run non-destructive Win32 GUI, crypto & profile smoke suite\n"
