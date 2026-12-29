@@ -289,6 +289,17 @@ void create_fonts(AppState& st) {
                                CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
 }
 
+std::wstring escape_win32_amp(const std::string& utf8) {
+    std::wstring w = utf8_to_wide(utf8);
+    std::wstring out;
+    out.reserve(w.size() + 4);
+    for (wchar_t c : w) {
+        if (c == L'&') out += L"&&";
+        else out += c;
+    }
+    return out;
+}
+
 void populate_audit_and_rows(AppState& st) {
     st.os = detect_os_info();
     st.office = detect_office_audit();
@@ -298,13 +309,13 @@ void populate_audit_and_rows(AppState& st) {
     std::ostringstream os_ss;
     os_ss << "OS: " << st.os.product_name << " (Build " << st.os.build << "." << st.os.ubr
           << ", " << arch_to_string(st.os.arch) << ")  |  Active: " << st.os.active_ui_lang
-          << "  |  " << (st.os.single_language_lock ? "Single Language (Clean Swap Mode)" : "Multi-Language Unlocked");
+          << "  |  " << (st.os.single_language_lock ? "Single Language (Swap)" : "Multi-Language");
 #if defined(_WIN32) && !defined(_WIN64)
     if (st.os.arch == Arch::X64 || st.os.arch == Arch::Arm64) {
         os_ss << "  [WARN: 32-bit build on 64-bit OS — use LangSwitch-x64.exe for DISM]";
     }
 #endif
-    SetWindowTextW(st.lbl_os, utf8_to_wide(os_ss.str()).c_str());
+    SetWindowTextW(st.lbl_os, escape_win32_amp(os_ss.str()).c_str());
 
     // Update Office header
     std::ostringstream off_ss;
@@ -320,7 +331,7 @@ void populate_audit_and_rows(AppState& st) {
     } else {
         off_ss << "Office: Not detected (Click-to-Run or MSI)";
     }
-    SetWindowTextW(st.lbl_office, utf8_to_wide(off_ss.str()).c_str());
+    SetWindowTextW(st.lbl_office, escape_win32_amp(off_ss.str()).c_str());
 
     if (st.os.is_elevated) {
         SetWindowTextW(st.btn_elevate, L"Administrator");
@@ -415,7 +426,7 @@ void populate_audit_and_rows(AppState& st) {
     } else {
         sys_ss << "Original Microsoft lpksetup.exe (Not replaced)";
     }
-    SetWindowTextW(st.lbl_sys_status, utf8_to_wide(sys_ss.str()).c_str());
+    SetWindowTextW(st.lbl_sys_status, escape_win32_amp(sys_ss.str()).c_str());
 
     st.saved_profiles = list_saved_profiles();
     if (st.cmb_profiles) {
@@ -440,36 +451,36 @@ void populate_audit_and_rows(AppState& st) {
     std::ostringstream p_ss;
     p_ss << "Power Tools, Offline WIM Pre-Localizer, Per-App Launcher & Profiles (Saved: " << st.saved_profiles.size() << ")\r\n"
          << "All operations use the language selected on Tab 1 (or active Windows UI language if none is selected).";
-    SetWindowTextW(st.lbl_power_info, utf8_to_wide(p_ss.str()).c_str());
+    SetWindowTextW(st.lbl_power_info, escape_win32_amp(p_ss.str()).c_str());
 }
 
 void apply_ui_translations(AppState& st) {
     SetWindowTextW(st.hwnd, utf8_to_wide(i18n::tr("app.title")).c_str());
     const char* tab_keys[] = {"tab.windows", "tab.office", "tab.offline", "tab.power", "tab.logs"};
     for (int i = 0; i < 5; ++i) {
-        std::wstring wt = utf8_to_wide(i18n::tr(tab_keys[i]));
+        std::wstring wt = escape_win32_amp(i18n::tr(tab_keys[i]));
         TCITEMW ti{};
         ti.mask = TCIF_TEXT;
         ti.pszText = const_cast<LPWSTR>(wt.c_str());
         TabCtrl_SetItem(st.tab_ctrl, i, &ti);
     }
-    SetWindowTextW(st.btn_win_dl,     utf8_to_wide(i18n::tr("btn.download")).c_str());
-    SetWindowTextW(st.btn_win_pause,  utf8_to_wide(i18n::tr("btn.pause")).c_str());
-    SetWindowTextW(st.btn_win_cancel, utf8_to_wide(i18n::tr("btn.cancel")).c_str());
-    SetWindowTextW(st.btn_win_apply,  utf8_to_wide(i18n::tr("btn.apply")).c_str());
-    SetWindowTextW(st.btn_off_full,   utf8_to_wide(i18n::tr("btn.off_full")).c_str());
-    SetWindowTextW(st.btn_off_proof,  utf8_to_wide(i18n::tr("btn.off_proof")).c_str());
-    SetWindowTextW(st.btn_off_repair, utf8_to_wide(i18n::tr("btn.off_repair")).c_str());
-    SetWindowTextW(st.btn_off_remove, utf8_to_wide(i18n::tr("btn.off_remove")).c_str());
-    SetWindowTextW(st.btn_sys_ifeo,   utf8_to_wide(i18n::tr("btn.sys_ifeo")).c_str());
-    SetWindowTextW(st.btn_sys_direct, utf8_to_wide(i18n::tr("btn.sys_direct")).c_str());
-    SetWindowTextW(st.btn_sys_restore,utf8_to_wide(i18n::tr("btn.sys_restore")).c_str());
-    SetWindowTextW(st.btn_sync_uwp,   utf8_to_wide(i18n::tr("btn.sync_uwp")).c_str());
-    SetWindowTextW(st.btn_boot_winre, utf8_to_wide(i18n::tr("btn.boot_winre")).c_str());
-    SetWindowTextW(st.btn_lcu_repair, utf8_to_wide(i18n::tr("btn.lcu_repair")).c_str());
-    SetWindowTextW(st.btn_reclaim,    utf8_to_wide(i18n::tr("btn.reclaim")).c_str());
-    SetWindowTextW(st.btn_shell_reg,  utf8_to_wide(i18n::tr("btn.shell_reg")).c_str());
-    SetWindowTextW(st.btn_save_profile,utf8_to_wide(i18n::tr("btn.save_profile")).c_str());
+    SetWindowTextW(st.btn_win_dl,     escape_win32_amp(i18n::tr("btn.download")).c_str());
+    SetWindowTextW(st.btn_win_pause,  escape_win32_amp(i18n::tr("btn.pause")).c_str());
+    SetWindowTextW(st.btn_win_cancel, escape_win32_amp(i18n::tr("btn.cancel")).c_str());
+    SetWindowTextW(st.btn_win_apply,  escape_win32_amp(i18n::tr("btn.apply")).c_str());
+    SetWindowTextW(st.btn_off_full,   escape_win32_amp(i18n::tr("btn.off_full")).c_str());
+    SetWindowTextW(st.btn_off_proof,  escape_win32_amp(i18n::tr("btn.off_proof")).c_str());
+    SetWindowTextW(st.btn_off_repair, escape_win32_amp(i18n::tr("btn.off_repair")).c_str());
+    SetWindowTextW(st.btn_off_remove, escape_win32_amp(i18n::tr("btn.off_remove")).c_str());
+    SetWindowTextW(st.btn_sys_ifeo,   escape_win32_amp(i18n::tr("btn.sys_ifeo")).c_str());
+    SetWindowTextW(st.btn_sys_direct, escape_win32_amp(i18n::tr("btn.sys_direct")).c_str());
+    SetWindowTextW(st.btn_sys_restore,escape_win32_amp(i18n::tr("btn.sys_restore")).c_str());
+    SetWindowTextW(st.btn_sync_uwp,   escape_win32_amp(i18n::tr("btn.sync_uwp")).c_str());
+    SetWindowTextW(st.btn_boot_winre, escape_win32_amp(i18n::tr("btn.boot_winre")).c_str());
+    SetWindowTextW(st.btn_lcu_repair, escape_win32_amp(i18n::tr("btn.lcu_repair")).c_str());
+    SetWindowTextW(st.btn_reclaim,    escape_win32_amp(i18n::tr("btn.reclaim")).c_str());
+    SetWindowTextW(st.btn_shell_reg,  escape_win32_amp(i18n::tr("btn.shell_reg")).c_str());
+    SetWindowTextW(st.btn_save_profile,escape_win32_amp(i18n::tr("btn.save_profile")).c_str());
 }
 
 void rebuild_win_listview(AppState& st) {
@@ -979,7 +990,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TAB_MAIN)), st->hinst, nullptr);
 
-            const wchar_t* tabs[] = { L"Windows Languages", L"Office (UI & Proofing)", L"Offline & System Replace", L"Power Tools & Profiles", L"Health & Live Logs" };
+            const wchar_t* tabs[] = { L"Windows Languages", L"Office (UI && Proofing)", L"Offline && System Replace", L"Power Tools && Profiles", L"Health && Live Logs" };
             for (int i = 0; i < 5; ++i) {
                 TCITEMW ti{};
                 ti.mask = TCIF_TEXT;
@@ -1013,13 +1024,13 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             add_col(st->list_win, 2, L"Est. Size", 80);
             add_col(st->list_win, 3, L"Inline Status / Progress", 310);
 
-            st->chk_welcome = CreateWindowExW(0, L"BUTTON", L"Welcome Screen & New Users",
+            st->chk_welcome = CreateWindowExW(0, L"BUTTON", L"Welcome Screen && New Users",
                 WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHK_WELCOME)), st->hinst, nullptr);
             st->chk_syslocale = CreateWindowExW(0, L"BUTTON", L"Non-Unicode System Locale",
                 WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHK_SYSLOCALE)), st->hinst, nullptr);
-            st->chk_fods = CreateWindowExW(0, L"BUTTON", L"Basic Typing & Fonts FODs",
+            st->chk_fods = CreateWindowExW(0, L"BUTTON", L"Basic Typing && Fonts FODs",
                 WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHK_FODS)), st->hinst, nullptr);
             st->chk_office = CreateWindowExW(0, L"BUTTON", L"Also Sync Office UI",
@@ -1046,7 +1057,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             st->btn_win_cancel = CreateWindowExW(0, L"BUTTON", L"Cancel",
                 WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_WIN_CANCEL)), st->hinst, nullptr);
-            st->btn_win_apply = CreateWindowExW(0, L"BUTTON", L"Apply & Sync Selected",
+            st->btn_win_apply = CreateWindowExW(0, L"BUTTON", L"Apply && Sync Selected",
                 WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_WIN_APPLY)), st->hinst, nullptr);
 
@@ -1080,7 +1091,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_OFF_REMOVE)), st->hinst, nullptr);
 
             // Tab 2: Offline & System File Replacement
-            st->lbl_cache_info = CreateWindowExW(0, L"STATIC", L"", WS_CHILD, 0, 0, 0, 0, hwnd, nullptr, st->hinst, nullptr);
+            st->lbl_cache_info = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_NOPREFIX, 0, 0, 0, 0, hwnd, nullptr, st->hinst, nullptr);
             st->btn_open_cache = CreateWindowExW(0, L"BUTTON", L"Open Cache Folder",
                 WS_CHILD | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_OPEN_CACHE)), st->hinst, nullptr);
@@ -1091,7 +1102,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 WS_CHILD | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_IMPORT_KIT)), st->hinst, nullptr);
 
-            st->lbl_sys_status = CreateWindowExW(0, L"STATIC", L"", WS_CHILD, 0, 0, 0, 0, hwnd, nullptr, st->hinst, nullptr);
+            st->lbl_sys_status = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_NOPREFIX, 0, 0, 0, 0, hwnd, nullptr, st->hinst, nullptr);
             st->btn_sys_ifeo = CreateWindowExW(0, L"BUTTON", L"Replace lpksetup (IFEO Hook - Safe)",
                 WS_CHILD | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_SYS_IFEO)), st->hinst, nullptr);
@@ -1107,13 +1118,13 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             st->btn_sync_uwp = CreateWindowExW(0, L"BUTTON", L"Sync Inbox UWP Apps",
                 WS_CHILD | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_SYNC_UWP)), st->hinst, nullptr);
-            st->btn_boot_winre = CreateWindowExW(0, L"BUTTON", L"Localize BootMgr & WinRE",
+            st->btn_boot_winre = CreateWindowExW(0, L"BUTTON", L"Localize BootMgr && WinRE",
                 WS_CHILD | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_BOOT_WINRE)), st->hinst, nullptr);
             st->btn_lcu_repair = CreateWindowExW(0, L"BUTTON", L"Repair Post-LCU Mixed Strings",
                 WS_CHILD | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_LCU_REPAIR)), st->hinst, nullptr);
-            st->btn_reclaim = CreateWindowExW(0, L"BUTTON", L"Audit & Reclaim Orphan Space",
+            st->btn_reclaim = CreateWindowExW(0, L"BUTTON", L"Audit && Reclaim Orphan Space",
                 WS_CHILD | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_RECLAIM)), st->hinst, nullptr);
             st->btn_save_profile = CreateWindowExW(0, L"BUTTON", L"Save Split-Language Profile",
@@ -1162,7 +1173,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
             // Bottom bar
             st->global_status = CreateWindowExW(0, L"STATIC", L"Ready — select a language to download inline or apply.",
-                WS_CHILD | WS_VISIBLE | SS_ENDELLIPSIS, 0, 0, 0, 0, hwnd,
+                WS_CHILD | WS_VISIBLE | SS_ENDELLIPSIS | SS_NOPREFIX, 0, 0, 0, 0, hwnd,
                 reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_GLOBAL_STATUS)), st->hinst, nullptr);
             st->global_progress = CreateWindowExW(0, PROGRESS_CLASSW, L"",
                 WS_CHILD | WS_VISIBLE | PBS_SMOOTH, 0, 0, 0, 0, hwnd,
@@ -1218,8 +1229,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 HWND ctrl = reinterpret_cast<HWND>(lp);
                 bool outer = (ctrl == st->lbl_os || ctrl == st->lbl_office || ctrl == st->global_status);
                 SetTextColor(hdc, (ctrl == st->lbl_office || ctrl == st->global_status) ? st->theme.muted_text : st->theme.text);
-                SetBkColor(hdc, outer ? st->theme.bg : st->theme.surface);
-                return reinterpret_cast<LRESULT>(outer ? st->theme.bg_brush : st->theme.surface_brush);
+                SetBkColor(hdc, outer ? st->theme.bg : st->theme.tab_surface);
+                return reinterpret_cast<LRESULT>(outer ? st->theme.bg_brush : st->theme.tab_surface_brush);
             }
             break;
 

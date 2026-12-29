@@ -48,6 +48,7 @@ void init_app_dark_mode_support() {
 void destroy_theme_palette(ThemePalette& palette) {
     if (palette.bg_brush) { DeleteObject(palette.bg_brush); palette.bg_brush = nullptr; }
     if (palette.surface_brush) { DeleteObject(palette.surface_brush); palette.surface_brush = nullptr; }
+    if (palette.tab_surface_brush) { DeleteObject(palette.tab_surface_brush); palette.tab_surface_brush = nullptr; }
 }
 
 void apply_window_theme(HWND hwnd, ThemePalette& palette) {
@@ -57,6 +58,7 @@ void apply_window_theme(HWND hwnd, ThemePalette& palette) {
     if (palette.dark) {
         palette.bg = RGB(32, 32, 32);
         palette.surface = RGB(43, 43, 43);
+        palette.tab_surface = RGB(40, 40, 40);
         palette.border = RGB(66, 66, 66);
         palette.text = RGB(242, 242, 242);
         palette.muted_text = RGB(175, 175, 175);
@@ -66,6 +68,7 @@ void apply_window_theme(HWND hwnd, ThemePalette& palette) {
     } else {
         palette.bg = RGB(243, 243, 243);
         palette.surface = RGB(255, 255, 255);
+        palette.tab_surface = RGB(249, 249, 249);
         palette.border = RGB(214, 214, 214);
         palette.text = RGB(24, 24, 24);
         palette.muted_text = RGB(96, 96, 96);
@@ -76,6 +79,7 @@ void apply_window_theme(HWND hwnd, ThemePalette& palette) {
 
     palette.bg_brush = CreateSolidBrush(palette.bg);
     palette.surface_brush = CreateSolidBrush(palette.surface);
+    palette.tab_surface_brush = CreateSolidBrush(palette.tab_surface);
 
     // Apply dark titlebar on Win10 1903+ / Win11 (silently ignored on Win8/8.1)
     BOOL dark_val = palette.dark ? TRUE : FALSE;

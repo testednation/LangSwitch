@@ -10,6 +10,7 @@ struct ThemePalette {
     bool dark = false;
     COLORREF bg = RGB(243, 243, 243);
     COLORREF surface = RGB(255, 255, 255);
+    COLORREF tab_surface = RGB(249, 249, 249);
     COLORREF border = RGB(218, 218, 218);
     COLORREF text = RGB(24, 24, 24);
     COLORREF muted_text = RGB(96, 96, 96);
@@ -18,6 +19,7 @@ struct ThemePalette {
     COLORREF warning = RGB(157, 93, 0);
     HBRUSH bg_brush = nullptr;
     HBRUSH surface_brush = nullptr;
+    HBRUSH tab_surface_brush = nullptr;
 };
 
 bool is_system_dark_mode();
