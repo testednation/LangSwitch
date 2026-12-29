@@ -82,5 +82,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create "${GITHUB_REF_NAME}" release-files/* \
+            --repo "${GITHUB_REPOSITORY}" \
             --title "LangSwitch ${GITHUB_REF_NAME}" \
             --notes "Automated release of LangSwitch (x64, x86, ARM64 + universal LangSwitch.exe launcher) with SHA256SUMS.txt."
