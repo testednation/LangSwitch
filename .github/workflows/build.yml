@@ -62,9 +62,25 @@ jobs:
           name: LangSwitch-${{ matrix.arch }}
           path: dist/*.exe
 
+  windows-smoke:
+    needs: windows-build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Download All Built Binaries
+        uses: actions/download-artifact@v7
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Run Windows Smoke Test Suite (x64, x86, Universal Stub & Live FE3 Probe)
+        shell: pwsh
+        run: pwsh -File scripts/smoke-test.ps1 -BinaryDir dist -IncludeNetwork
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: windows-build
+    needs: [windows-build, windows-smoke]
     runs-on: ubuntu-latest
     steps:
       - name: Download All Build Artifacts

@@ -60,6 +60,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR lpCmdLine, int) {
         build_sibling_path(self_path, L"LangSwitch-x64.exe", target, MAX_PATH * 2);
     }
     if (!file_exists(target)) {
+        build_sibling_path(self_path, L"LangSwitch-x86.exe", target, MAX_PATH * 2);
+    }
+    if (!file_exists(target)) {
         MessageBoxW(nullptr, L"Could not locate matching LangSwitch architecture binary (LangSwitch-x64.exe / -x86.exe / -arm64.exe).",
                     L"LangSwitch Launcher", MB_ICONERROR);
         return 2;
@@ -78,8 +81,20 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR lpCmdLine, int) {
 
     STARTUPINFOW si{};
     si.cb = sizeof(si);
+    HANDLE h_in = GetStdHandle(STD_INPUT_HANDLE);
+    HANDLE h_out = GetStdHandle(STD_OUTPUT_HANDLE);
+    HANDLE h_err = GetStdHandle(STD_ERROR_HANDLE);
+    BOOL inherit = FALSE;
+    if ((h_out && h_out != INVALID_HANDLE_VALUE) || (h_err && h_err != INVALID_HANDLE_VALUE)) {
+        si.dwFlags |= STARTF_USESTDHANDLES;
+        si.hStdInput = h_in;
+        si.hStdOutput = h_out;
+        si.hStdError = h_err;
+        inherit = TRUE;
+    }
+
     PROCESS_INFORMATION pi{};
-    if (!CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+    if (!CreateProcessW(nullptr, cmd, nullptr, nullptr, inherit, 0, nullptr, nullptr, &si, &pi)) {
         MessageBoxW(nullptr, L"Failed to launch LangSwitch architecture binary.", L"LangSwitch Launcher", MB_ICONERROR);
         return 3;
     }

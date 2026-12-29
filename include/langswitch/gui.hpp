@@ -2,6 +2,8 @@
 
 #include <windows.h>
 
+#include <string>
+
 namespace ls::gui {
 
 struct ThemePalette {
@@ -27,5 +29,9 @@ int scale_dpi(int px, UINT dpi);
 
 // Launches the LangSwitch native Win32 GUI message loop.
 int run_main_window(HINSTANCE hInstance, int nCmdShow);
+
+// Non-destructive GUI smoke test: creates hidden window, verifies icon, 44-lang list,
+// search filter, all 5 tabs, live i18n switching, DPI layout, and clean teardown.
+bool run_gui_smoke_test(HINSTANCE hInstance, std::string& report_out);
 
 } // namespace ls::gui

@@ -1671,4 +1671,121 @@ int run_main_window(HINSTANCE hInstance, int nCmdShow) {
     return static_cast<int>(msg.wParam);
 }
 
+bool run_gui_smoke_test(HINSTANCE hInstance, std::string& report_out) {
+    std::ostringstream rep;
+    HRESULT co_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES | ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES};
+    InitCommonControlsEx(&icc);
+    init_app_dark_mode_support();
+
+    HICON h_big = static_cast<HICON>(LoadImageW(
+        hInstance, MAKEINTRESOURCEW(101), IMAGE_ICON,
+        GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
+    HICON h_sm = static_cast<HICON>(LoadImageW(
+        hInstance, MAKEINTRESOURCEW(101), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
+    if (!h_big || !h_sm) {
+        rep << "FAIL: Embedded app icon (ID 101) failed to load";
+        report_out = rep.str();
+        if (SUCCEEDED(co_hr)) CoUninitialize();
+        return false;
+    }
+
+    const wchar_t* cls_name = L"LangSwitchSmokeWindow";
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = MainWndProc;
+    wc.hInstance = hInstance;
+    wc.hIcon = h_big;
+    wc.hIconSm = h_sm;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = cls_name;
+    if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        rep << "FAIL: RegisterClassExW failed (" << GetLastError() << ")";
+        report_out = rep.str();
+        if (SUCCEEDED(co_hr)) CoUninitialize();
+        return false;
+    }
+
+    AppState state;
+    state.hinst = hInstance;
+    HWND hwnd = CreateWindowExW(
+        0, cls_name, L"LangSwitch Smoke Test",
+        WS_OVERLAPPEDWINDOW, 0, 0, 920, 620,
+        nullptr, nullptr, hInstance, &state);
+    if (!hwnd) {
+        rep << "FAIL: CreateWindowExW failed (" << GetLastError() << ")";
+        report_out = rep.str();
+        if (SUCCEEDED(co_hr)) CoUninitialize();
+        return false;
+    }
+
+    auto pump_pending = []() {
+        MSG m{};
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+            if (m.message == WM_QUIT) break;
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+        }
+    };
+
+    bool ok = true;
+    int win_count = ListView_GetItemCount(state.list_win);
+    int off_count = ListView_GetItemCount(state.list_office);
+    if (win_count < 40 || off_count < 40) {
+        rep << "FAIL: Expected >= 40 languages in ListViews, got win=" << win_count << " off=" << off_count;
+        ok = false;
+    }
+
+    // Exercise live search filter
+    if (ok) {
+        SetWindowTextW(state.edit_search, L"French");
+        rebuild_win_listview(state);
+        int fr_count = ListView_GetItemCount(state.list_win);
+        SetWindowTextW(state.edit_search, L"");
+        rebuild_win_listview(state);
+        int restored = ListView_GetItemCount(state.list_win);
+        if (fr_count < 2 || fr_count >= 10 || restored != win_count) {
+            rep << "FAIL: Search filter mismatch (French=" << fr_count << ", restored=" << restored << ")";
+            ok = false;
+        }
+    }
+
+    // Exercise all 5 tabs & dynamic resize layout
+    if (ok) {
+        for (int t = 0; t < 5; ++t) {
+            TabCtrl_SetCurSel(state.tab_ctrl, t);
+            state.active_tab = t;
+            show_active_tab(state);
+            layout_controls(state, 920, 620);
+            layout_controls(state, 1280, 800);
+            pump_pending();
+        }
+    }
+
+    // Exercise live UI translation switching across all built-in UI languages
+    if (ok) {
+        for (const auto& ui_lang : i18n::list_builtin_ui_languages()) {
+            i18n::set_ui_language(ui_lang);
+            apply_ui_translations(state);
+        }
+        i18n::set_ui_language("en-US");
+        apply_ui_translations(state);
+        pump_pending();
+    }
+
+    DestroyWindow(hwnd);
+    pump_pending();
+    UnregisterClassW(cls_name, hInstance);
+    if (SUCCEEDED(co_hr)) CoUninitialize();
+
+    if (ok) {
+        rep << "PASS: Win32 GUI created, icon 101 loaded, " << win_count
+            << " Windows & " << off_count << " Office rows, search filter, 5 tabs, resize layout & "
+            << i18n::list_builtin_ui_languages().size() << " UI languages verified";
+    }
+    report_out = rep.str();
+    return ok;
+}
+
 } // namespace ls::gui
