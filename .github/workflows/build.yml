@@ -3,8 +3,10 @@ name: Build LangSwitch (x64 & x86)
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
 
 jobs:
   windows-build:
@@ -21,7 +23,7 @@ jobs:
             exe_name: LangSwitch-x86.exe
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Configure CMake (${{ matrix.arch }})
         run: cmake -B build -A ${{ matrix.cmake_arch }}
@@ -33,7 +35,7 @@ jobs:
         run: ctest --test-dir build -C Release --output-on-failure
 
       - name: Upload Artifact (${{ matrix.exe_name }})
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: LangSwitch-${{ matrix.arch }}
           path: build/Release/${{ matrix.exe_name }}
