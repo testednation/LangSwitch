@@ -14,6 +14,23 @@ namespace ls {
 
 namespace {
 
+struct ResourceId {
+    bool is_int = false;
+    WORD int_id = 0;
+    std::wstring str_id;
+
+    LPCWSTR as_ptr() const {
+        return is_int ? MAKEINTRESOURCEW(int_id) : str_id.c_str();
+    }
+};
+
+struct RawResourceItem {
+    ResourceId type;
+    ResourceId name;
+    WORD lang_id = 0;
+    std::vector<uint8_t> raw;
+};
+
 struct StringBlockWorkItem {
     WORD block_id = 0;
     WORD lang_id = 0;
@@ -50,6 +67,52 @@ BOOL CALLBACK enum_str_name_proc(HMODULE hModule, LPCWSTR lpType, LPWSTR lpName,
     auto* items = reinterpret_cast<std::vector<StringBlockWorkItem>*>(lParam);
     EnumLangCtx ctx{hModule, static_cast<WORD>(reinterpret_cast<uintptr_t>(lpName)), items};
     EnumResourceLanguagesW(hModule, lpType, lpName, enum_str_lang_proc, reinterpret_cast<LONG_PTR>(&ctx));
+    return TRUE;
+}
+
+ResourceId make_res_id(LPCWSTR p) {
+    ResourceId id;
+    if (IS_INTRESOURCE(p)) {
+        id.is_int = true;
+        id.int_id = static_cast<WORD>(reinterpret_cast<uintptr_t>(p));
+    } else if (p) {
+        id.is_int = false;
+        id.str_id = p;
+    }
+    return id;
+}
+
+BOOL CALLBACK enum_all_lang_proc(HMODULE hModule, LPCWSTR lpType, LPCWSTR lpName, WORD wLang, LONG_PTR lParam) {
+    auto* out = reinterpret_cast<std::vector<RawResourceItem>*>(lParam);
+    HRSRC hr = FindResourceExW(hModule, lpType, lpName, wLang);
+    if (!hr) return TRUE;
+    HGLOBAL hg = LoadResource(hModule, hr);
+    if (!hg) return TRUE;
+    DWORD sz = SizeofResource(hModule, hr);
+    const void* ptr = LockResource(hg);
+    if (ptr && sz > 0) {
+        RawResourceItem item;
+        item.type = make_res_id(lpType);
+        item.name = make_res_id(lpName);
+        item.lang_id = wLang;
+        item.raw.resize(sz);
+        std::memcpy(item.raw.data(), ptr, sz);
+        out->push_back(std::move(item));
+    }
+    return TRUE;
+}
+
+BOOL CALLBACK enum_all_name_proc(HMODULE hModule, LPCWSTR lpType, LPWSTR lpName, LONG_PTR lParam) {
+    EnumResourceLanguagesW(hModule, lpType, lpName, enum_all_lang_proc, lParam);
+    return TRUE;
+}
+
+BOOL CALLBACK enum_all_type_proc(HMODULE hModule, LPWSTR lpType, LONG_PTR lParam) {
+    // Skip Windows RC-Config ("MUI") resource when rebuilding a modified .mui so UpdateResourceW succeeds
+    if (!IS_INTRESOURCE(lpType) && lpType && _wcsicmp(lpType, L"MUI") == 0) {
+        return TRUE;
+    }
+    EnumResourceNamesW(hModule, lpType, enum_all_name_proc, lParam);
     return TRUE;
 }
 
@@ -102,6 +165,7 @@ bool compile_mui_from_ini(const std::string& src_mui_path,
         error_out = "CopyFileW failed (" + std::to_string(GetLastError()) + "): " + src_mui_path + " -> " + out_mui_path;
         return false;
     }
+    SetFileAttributesW(wout.c_str(), FILE_ATTRIBUTE_NORMAL);
 
     HMODULE hmod = LoadLibraryExW(wsrc.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
     if (!hmod) {
@@ -111,17 +175,19 @@ bool compile_mui_from_ini(const std::string& src_mui_path,
 
     std::vector<StringBlockWorkItem> blocks;
     EnumResourceNamesW(hmod, RT_STRING, enum_str_name_proc, reinterpret_cast<LONG_PTR>(&blocks));
+    std::vector<RawResourceItem> all_res;
+    EnumResourceTypesW(hmod, enum_all_type_proc, reinterpret_cast<LONG_PTR>(&all_res));
     FreeLibrary(hmod);
 
     stats_out.blocks_scanned = static_cast<uint32_t>(blocks.size());
 
-    HANDLE hupd = BeginUpdateResourceW(wout.c_str(), FALSE);
-    if (!hupd) {
-        error_out = "BeginUpdateResourceW failed (" + std::to_string(GetLastError()) + ") on " + out_mui_path;
-        return false;
-    }
-
-    uint32_t updated_blocks = 0;
+    // Precompute patched RT_STRING blocks once
+    struct PatchedBlock {
+        WORD block_id = 0;
+        WORD lang_id = 0;
+        std::vector<uint8_t> encoded;
+    };
+    std::vector<PatchedBlock> patched;
     for (const auto& blk : blocks) {
         std::array<std::u16string, 16> entries;
         if (!decode_rt_string_block(blk.raw, entries)) continue;
@@ -140,30 +206,88 @@ bool compile_mui_from_ini(const std::string& src_mui_path,
                 ++stats_out.strings_replaced;
             }
         }
-
         if (dirty) {
-            auto encoded = encode_rt_string_block(entries);
-            if (!UpdateResourceW(hupd, RT_STRING, MAKEINTRESOURCEW(blk.block_id), blk.lang_id,
-                                 encoded.data(), static_cast<DWORD>(encoded.size()))) {
-                EndUpdateResourceW(hupd, TRUE);
-                error_out = "UpdateResourceW failed (" + std::to_string(GetLastError()) + ") for block " +
-                            std::to_string(blk.block_id);
-                return false;
-            }
-            ++updated_blocks;
+            patched.push_back({blk.block_id, blk.lang_id, encode_rt_string_block(entries)});
         }
     }
 
-    if (!EndUpdateResourceW(hupd, FALSE)) {
-        error_out = "EndUpdateResourceW failed (" + std::to_string(GetLastError()) + ")";
-        return false;
+    // Pass 1: In-place update (fast path for standard .exe/.dll files without RC-Config MUI lock)
+    bool in_place_ok = false;
+    DWORD pass1_err = 0;
+    {
+        HANDLE hupd = BeginUpdateResourceW(wout.c_str(), FALSE);
+        if (hupd) {
+            bool all_ok = true;
+            for (const auto& pb : patched) {
+                if (!UpdateResourceW(hupd, RT_STRING, MAKEINTRESOURCEW(pb.block_id), pb.lang_id,
+                                     const_cast<uint8_t*>(pb.encoded.data()),
+                                     static_cast<DWORD>(pb.encoded.size()))) {
+                    pass1_err = GetLastError();
+                    all_ok = false;
+                    break;
+                }
+            }
+            if (all_ok) {
+                if (EndUpdateResourceW(hupd, FALSE)) {
+                    in_place_ok = true;
+                } else {
+                    pass1_err = GetLastError();
+                }
+            } else {
+                EndUpdateResourceW(hupd, TRUE);
+            }
+        } else {
+            pass1_err = GetLastError();
+        }
+    }
+
+    // Pass 2: Full resource-tree rebuild (required for Microsoft RC-Config .mui files where
+    // Windows' UpdateResourceW rejects in-place modification with bDeleteExistingResources=FALSE)
+    if (!in_place_ok) {
+        CopyFileW(wsrc.c_str(), wout.c_str(), FALSE);
+        SetFileAttributesW(wout.c_str(), FILE_ATTRIBUTE_NORMAL);
+
+        HANDLE hupd = BeginUpdateResourceW(wout.c_str(), TRUE);
+        if (!hupd) {
+            error_out = "BeginUpdateResourceW(rebuild) failed (" + std::to_string(GetLastError()) +
+                        ", pass1=" + std::to_string(pass1_err) + ") on " + out_mui_path;
+            return false;
+        }
+
+        for (const auto& item : all_res) {
+            const std::vector<uint8_t>* payload = &item.raw;
+            if (item.type.is_int && item.type.int_id == reinterpret_cast<uintptr_t>(RT_STRING) && item.name.is_int) {
+                for (const auto& pb : patched) {
+                    if (pb.block_id == item.name.int_id && pb.lang_id == item.lang_id) {
+                        payload = &pb.encoded;
+                        break;
+                    }
+                }
+            }
+            if (!UpdateResourceW(hupd, item.type.as_ptr(), item.name.as_ptr(), item.lang_id,
+                                 const_cast<uint8_t*>(payload->data()),
+                                 static_cast<DWORD>(payload->size()))) {
+                DWORD err = GetLastError();
+                EndUpdateResourceW(hupd, TRUE);
+                error_out = "UpdateResourceW(rebuild) failed (" + std::to_string(err) +
+                            ", pass1=" + std::to_string(pass1_err) + ")";
+                return false;
+            }
+        }
+
+        if (!EndUpdateResourceW(hupd, FALSE)) {
+            error_out = "EndUpdateResourceW(rebuild) failed (" + std::to_string(GetLastError()) +
+                        ", pass1=" + std::to_string(pass1_err) + ")";
+            return false;
+        }
     }
 
     if (on_log) {
         on_log("MUI", "Compiled " + out_mui_path + " (" + mod_name + "): scanned " +
                       std::to_string(stats_out.blocks_scanned) + " RT_STRING block(s), replaced " +
                       std::to_string(stats_out.strings_replaced) + " string(s) across " +
-                      std::to_string(updated_blocks) + " block(s).");
+                      std::to_string(patched.size()) + " block(s)" +
+                      (in_place_ok ? "." : " [RC-Config rebuild]."));
     }
     return true;
 }
