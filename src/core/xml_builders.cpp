@@ -1,0 +1,523 @@
+#include "langswitch/xml_builders.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <sstream>
+
+namespace ls {
+
+namespace {
+
+std::string to_lower_copy(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return s;
+}
+
+std::string xml_unescape_basic(std::string s) {
+    auto replace_all = [&](const std::string& from, const std::string& to) {
+        size_t pos = 0;
+        while ((pos = s.find(from, pos)) != std::string::npos) {
+            s.replace(pos, from.size(), to);
+            pos += to.size();
+        }
+    };
+    replace_all("&amp;", "&");
+    replace_all("&lt;", "<");
+    replace_all("&gt;", ">");
+    replace_all("&quot;", "\"");
+    replace_all("&apos;", "'");
+    return s;
+}
+
+std::optional<std::string> extract_tag_content(const std::string& xml,
+                                               const std::string& tag,
+                                               size_t start_pos = 0,
+                                               size_t* end_pos_out = nullptr) {
+    const std::string open_prefix = "<" + tag;
+    size_t open = xml.find(open_prefix, start_pos);
+    while (open != std::string::npos) {
+        size_t after = open + open_prefix.size();
+        if (after < xml.size() && (xml[after] == '>' || xml[after] == ' ' || xml[after] == '\t' || xml[after] == '\r' || xml[after] == '\n')) {
+            break;
+        }
+        open = xml.find(open_prefix, after);
+    }
+    if (open == std::string::npos) return std::nullopt;
+    size_t gt = xml.find('>', open);
+    if (gt == std::string::npos) return std::nullopt;
+    if (gt > 0 && xml[gt - 1] == '/') {
+        if (end_pos_out) *end_pos_out = gt + 1;
+        return std::string();
+    }
+    const std::string close_tag = "</" + tag + ">";
+    size_t close = xml.find(close_tag, gt + 1);
+    if (close == std::string::npos) return std::nullopt;
+    if (end_pos_out) *end_pos_out = close + close_tag.size();
+    return xml.substr(gt + 1, close - (gt + 1));
+}
+
+std::optional<std::string> extract_attr(const std::string& tag_text, const std::string& attr_name) {
+    const std::string pat = attr_name + "=\"";
+    size_t pos = tag_text.find(pat);
+    if (pos == std::string::npos) return std::nullopt;
+    pos += pat.size();
+    size_t end = tag_text.find('"', pos);
+    if (end == std::string::npos) return std::nullopt;
+    return xml_unescape_basic(tag_text.substr(pos, end - pos));
+}
+
+bool package_matches_arch(const std::string& filename_or_moniker, Arch filter_arch) {
+    if (filter_arch == Arch::Unknown) return true;
+    const std::string lower = to_lower_copy(filename_or_moniker);
+    // Neutral packages apply to every architecture (many LXPs are neutral!)
+    if (lower.find("_neutral_") != std::string::npos || lower.find(".neutral.") != std::string::npos) {
+        return true;
+    }
+    // Check arm64 BEFORE arm so arm64 isn't misclassified as 32-bit arm
+    const bool is_arm64 = lower.find("_arm64_") != std::string::npos || lower.find("arm64") != std::string::npos;
+    const bool is_x64 = lower.find("_x64_") != std::string::npos || lower.find("amd64") != std::string::npos;
+    const bool is_x86 = lower.find("_x86_") != std::string::npos;
+
+    if (!is_arm64 && !is_x64 && !is_x86) return true; // Architecture-agnostic filename
+    switch (filter_arch) {
+        case Arch::Arm64: return is_arm64;
+        case Arch::X64:   return is_x64;
+        case Arch::X86:   return is_x86;
+        default:          return true;
+    }
+}
+
+} // namespace
+
+std::string xml_escape(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 16);
+    for (char c : s) {
+        switch (c) {
+            case '&':  out += "&amp;";  break;
+            case '<':  out += "&lt;";   break;
+            case '>':  out += "&gt;";   break;
+            case '"':  out += "&quot;"; break;
+            case '\'': out += "&apos;"; break;
+            default:   out += c;        break;
+        }
+    }
+    return out;
+}
+
+std::string build_fe3_get_cookie_soap(const std::string& created_iso,
+                                      const std::string& expires_iso) {
+    std::ostringstream os;
+    os << R"(<?xml version="1.0" encoding="utf-8"?>)"
+       << R"(<s:Envelope xmlns:a="http://www.w3.org/2005/08/addressing" xmlns:s="http://www.w3.org/2003/05/soap-envelope">)"
+       << R"(<s:Header>)"
+       << R"(<a:Action s:mustUnderstand="1">http://www.microsoft.com/SoftwareDistribution/Server/ClientWebService/GetCookie</a:Action>)"
+       << R"(<a:MessageID>urn:uuid:6c9d2e41-2a31-4f9b-9c3c-7c52a1b44001</a:MessageID>)"
+       << R"(<a:To s:mustUnderstand="1">https://fe3cr.delivery.mp.microsoft.com/ClientWebService/client.asmx</a:To>)"
+       << R"(<o:Security s:mustUnderstand="1" xmlns:o="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd">)"
+       << R"(<u:Timestamp xmlns:u="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">)"
+       << "<u:Created>" << xml_escape(created_iso) << "</u:Created>"
+       << "<u:Expires>" << xml_escape(expires_iso) << "</u:Expires>"
+       << R"(</u:Timestamp>)"
+       << R"(<wuws:WindowsUpdateTicketsToken wsu:id="ClientMSA" xmlns:wsu="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd" xmlns:wuws="http://schemas.microsoft.com/msus/2014/10/WindowsUpdateAuthorization">)"
+       << R"(<TicketType Name="MSA" Version="1.0" Policy="MBI_SSL"><user/></TicketType>)"
+       << R"(</wuws:WindowsUpdateTicketsToken></o:Security></s:Header>)"
+       << R"(<s:Body><GetCookie xmlns="http://www.microsoft.com/SoftwareDistribution/Server/ClientWebService"><lastChange>2020-01-01T00:00:00Z</lastChange><currentTime>)"
+       << xml_escape(created_iso)
+       << R"(</currentTime><protocolVersion>1.81</protocolVersion></GetCookie></s:Body></s:Envelope>)";
+    return os.str();
+}
+
+std::string build_fe3_sync_updates_soap(const std::string& encrypted_cookie,
+                                        const std::string& wu_category_id,
+                                        const std::string& created_iso,
+                                        const std::string& expires_iso,
+                                        uint32_t os_build,
+                                        Arch arch) {
+    // Baseline non-leaf infrastructure category IDs expected by Microsoft FE3
+    static const int kBaselineIds[] = {
+        1, 2, 11, 19, 2359974, 5169044, 8788830, 23110993, 23110994,
+        59830006, 59830007, 59830008, 60484010, 62450018, 62450019, 62450020,
+        98959022, 98959023, 98959024, 98959025, 98959026, 129905029, 130040030,
+        130040031, 130040032, 130040033, 138372035, 138372036, 139536037,
+        158941041, 158941042, 158941043, 158941044
+    };
+
+    const std::string os_ver = "10.0." + std::to_string(os_build ? os_build : 26100) + ".0";
+    const std::string arch_str = (arch == Arch::Arm64) ? "ARM64" : (arch == Arch::X86 ? "x86" : "x64");
+    const std::string device_attrs =
+        "E:BranchReadinessLevel=CBB&amp;DchuNvidiaGrfxExists=1&amp;ProcessorIdentifier=" + arch_str +
+        "&amp;CurrentBranch=rs_prerelease&amp;DataVer_RS5=1942&amp;FlightRing=Retail&amp;AttrDataVer=57"
+        "&amp;InstallLanguage=en-US&amp;InstallationType=Client&amp;FlightingBranchName=&amp;OSSkuId=48"
+        "&amp;App=WU_STORE&amp;OSVersion=" + os_ver + "&amp;DeviceFamily=Windows.Desktop";
+
+    std::ostringstream os;
+    os << R"(<?xml version="1.0" encoding="utf-8"?>)"
+       << R"(<s:Envelope xmlns:a="http://www.w3.org/2005/08/addressing" xmlns:s="http://www.w3.org/2003/05/soap-envelope">)"
+       << R"(<s:Header>)"
+       << R"(<a:Action s:mustUnderstand="1">http://www.microsoft.com/SoftwareDistribution/Server/ClientWebService/SyncUpdates</a:Action>)"
+       << R"(<a:MessageID>urn:uuid:6c9d2e41-2a31-4f9b-9c3c-7c52a1b44002</a:MessageID>)"
+       << R"(<a:To s:mustUnderstand="1">https://fe3cr.delivery.mp.microsoft.com/ClientWebService/client.asmx</a:To>)"
+       << R"(<o:Security s:mustUnderstand="1" xmlns:o="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd">)"
+       << R"(<u:Timestamp xmlns:u="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">)"
+       << "<u:Created>" << xml_escape(created_iso) << "</u:Created>"
+       << "<u:Expires>" << xml_escape(expires_iso) << "</u:Expires>"
+       << R"(</u:Timestamp></o:Security></s:Header>)"
+       << R"(<s:Body><SyncUpdates xmlns="http://www.microsoft.com/SoftwareDistribution/Server/ClientWebService">)"
+       << "<cookie><Expiration>" << xml_escape(expires_iso) << "</Expiration><EncryptedData>"
+       << xml_escape(encrypted_cookie) << "</EncryptedData></cookie>"
+       << "<parameters><ExpressQuery>false</ExpressQuery><InstalledNonLeafUpdateIDs>";
+    for (int id : kBaselineIds) {
+        os << "<int>" << id << "</int>";
+    }
+    os << "</InstalledNonLeafUpdateIDs><OtherCachedUpdateIDs/><SkipSoftwareSync>false</SkipSoftwareSync>"
+       << "<NeedTwoGroupOutOfScopeUpdates>true</NeedTwoGroupOutOfScopeUpdates>"
+       << "<FilterAppCategoryIds><CategoryIdentifier><Id>" << xml_escape(wu_category_id)
+       << "</Id></CategoryIdentifier></FilterAppCategoryIds>"
+       << "<TreatAppCategoryIdsAsInstalled>true</TreatAppCategoryIdsAsInstalled>"
+       << "<AlsoPerformRegularSync>false</AlsoPerformRegularSync><ComputerSpec/>"
+       << "<ExtendedUpdateInfoParameters><XmlUpdateFragmentTypes>"
+       << "<XmlUpdateFragmentType>Extended</XmlUpdateFragmentType>"
+       << "<XmlUpdateFragmentType>LocalizedProperties</XmlUpdateFragmentType>"
+       << "</XmlUpdateFragmentTypes><Locales><string>en-US</string></Locales></ExtendedUpdateInfoParameters>"
+       << "<ClientPreferredLanguages><string>en-US</string></ClientPreferredLanguages>"
+       << "<ProductsParameters><SyncCurrentVersionOnly>false</SyncCurrentVersionOnly>"
+       << "<DeviceAttributes>" << device_attrs << "</DeviceAttributes>"
+       << "<CallerAttributes>Interactive=1;IsSeeker=1;Acquisition=1;</CallerAttributes>"
+       << "<Products/></ProductsParameters></parameters></SyncUpdates></s:Body></s:Envelope>";
+    return os.str();
+}
+
+std::string build_fe3_extended_info_soap(const std::string& encrypted_cookie,
+                                         const std::vector<Fe3UpdateRevision>& revisions,
+                                         const std::string& created_iso,
+                                         const std::string& expires_iso) {
+    std::ostringstream os;
+    os << R"(<?xml version="1.0" encoding="utf-8"?>)"
+       << R"(<s:Envelope xmlns:a="http://www.w3.org/2005/08/addressing" xmlns:s="http://www.w3.org/2003/05/soap-envelope">)"
+       << R"(<s:Header>)"
+       << R"(<a:Action s:mustUnderstand="1">http://www.microsoft.com/SoftwareDistribution/Server/ClientWebService/GetExtendedUpdateInfo2</a:Action>)"
+       << R"(<a:MessageID>urn:uuid:6c9d2e41-2a31-4f9b-9c3c-7c52a1b44003</a:MessageID>)"
+       << R"(<a:To s:mustUnderstand="1">https://fe3cr.delivery.mp.microsoft.com/ClientWebService/client.asmx/secured</a:To>)"
+       << R"(<o:Security s:mustUnderstand="1" xmlns:o="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd">)"
+       << R"(<u:Timestamp xmlns:u="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">)"
+       << "<u:Created>" << xml_escape(created_iso) << "</u:Created>"
+       << "<u:Expires>" << xml_escape(expires_iso) << "</u:Expires>"
+       << R"(</u:Timestamp></o:Security></s:Header>)"
+       << R"(<s:Body><GetExtendedUpdateInfo2 xmlns="http://www.microsoft.com/SoftwareDistribution/Server/ClientWebService">)"
+       << "<cookie><Expiration>" << xml_escape(expires_iso) << "</Expiration><EncryptedData>"
+       << xml_escape(encrypted_cookie) << "</EncryptedData></cookie><updateIDs>";
+    for (const auto& rev : revisions) {
+        os << "<UpdateIdentity><UpdateID>" << xml_escape(rev.update_id)
+           << "</UpdateID><RevisionNumber>" << xml_escape(rev.revision_number)
+           << "</RevisionNumber></UpdateIdentity>";
+    }
+    os << "</updateIDs><infoTypes><XmlUpdateFragmentType>FileUrl</XmlUpdateFragmentType>"
+       << "<XmlUpdateFragmentType>FileDecryption</XmlUpdateFragmentType></infoTypes>"
+       << "<deviceAttributes>E:BranchReadinessLevel=CBB&amp;FlightRing=Retail</deviceAttributes>"
+       << "</GetExtendedUpdateInfo2></s:Body></s:Envelope>";
+    return os.str();
+}
+
+std::string build_displaycatalog_pfn_url(const std::string& package_family_name) {
+    return "https://displaycatalog.mp.microsoft.com/v7.0/products/lookup?alternateId=" +
+           package_family_name +
+           "&fieldsTemplate=Details&market=US&languages=en-us&value=PackageFamilyName";
+}
+
+std::string build_fe3_cbs_lp_sync_soap(const std::string& encrypted_cookie,
+                                       const std::string& created_iso,
+                                       const std::string& expires_iso,
+                                       uint32_t os_build,
+                                       Arch arch,
+                                       const std::string& bcp47) {
+    const std::string os_ver = "10.0." + std::to_string(os_build ? os_build : 26100) + ".0";
+    const std::string arch_str = (arch == Arch::Arm64) ? "ARM64" : (arch == Arch::X86 ? "x86" : "x64");
+    const std::string device_attrs =
+        "E:BranchReadinessLevel=CBB&amp;ProcessorIdentifier=" + arch_str +
+        "&amp;FlightRing=Retail&amp;InstallLanguage=" + xml_escape(bcp47) +
+        "&amp;InstallationType=Client&amp;OSSkuId=48&amp;OSVersion=" + os_ver +
+        "&amp;DeviceFamily=Windows.Desktop";
+
+    std::ostringstream os;
+    os << R"(<?xml version="1.0" encoding="utf-8"?>)"
+       << R"(<s:Envelope xmlns:a="http://www.w3.org/2005/08/addressing" xmlns:s="http://www.w3.org/2003/05/soap-envelope">)"
+       << R"(<s:Header>)"
+       << R"(<a:Action s:mustUnderstand="1">http://www.microsoft.com/SoftwareDistribution/Server/ClientWebService/SyncUpdates</a:Action>)"
+       << R"(<a:MessageID>urn:uuid:6c9d2e41-2a31-4f9b-9c3c-7c52a1b44010</a:MessageID>)"
+       << R"(<a:To s:mustUnderstand="1">https://fe3.delivery.mp.microsoft.com/ClientWebService/client.asmx</a:To>)"
+       << R"(<o:Security s:mustUnderstand="1" xmlns:o="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-secext-1.0.xsd">)"
+       << R"(<u:Timestamp xmlns:u="http://docs.oasis-open.org/wss/2004/01/oasis-200401-wss-wssecurity-utility-1.0.xsd">)"
+       << "<u:Created>" << xml_escape(created_iso) << "</u:Created>"
+       << "<u:Expires>" << xml_escape(expires_iso) << "</u:Expires>"
+       << R"(</u:Timestamp></o:Security></s:Header>)"
+       << R"(<s:Body><SyncUpdates xmlns="http://www.microsoft.com/SoftwareDistribution/Server/ClientWebService">)"
+       << "<cookie><Expiration>" << xml_escape(expires_iso) << "</Expiration><EncryptedData>"
+       << xml_escape(encrypted_cookie) << "</EncryptedData></cookie>"
+       << "<parameters><ExpressQuery>false</ExpressQuery><InstalledNonLeafUpdateIDs/>"
+       << "<OtherCachedUpdateIDs/><SkipSoftwareSync>false</SkipSoftwareSync>"
+       << "<NeedTwoGroupOutOfScopeUpdates>true</NeedTwoGroupOutOfScopeUpdates>"
+       << "<AlsoPerformRegularSync>true</AlsoPerformRegularSync><ComputerSpec/>"
+       << "<ExtendedUpdateInfoParameters><XmlUpdateFragmentTypes>"
+       << "<XmlUpdateFragmentType>Extended</XmlUpdateFragmentType>"
+       << "<XmlUpdateFragmentType>LocalizedProperties</XmlUpdateFragmentType>"
+       << "</XmlUpdateFragmentTypes><Locales><string>" << xml_escape(bcp47) << "</string></Locales></ExtendedUpdateInfoParameters>"
+       << "<ClientPreferredLanguages><string>" << xml_escape(bcp47) << "</string></ClientPreferredLanguages>"
+       << "<ProductsParameters><SyncCurrentVersionOnly>true</SyncCurrentVersionOnly>"
+       << "<DeviceAttributes>" << device_attrs << "</DeviceAttributes>"
+       << "<CallerAttributes>Interactive=1;IsSeeker=1;Acquisition=1;</CallerAttributes>"
+       << "<Products>PN=Client.OS.rs2." << arch_str << "&amp;V=" << os_ver << "</Products>"
+       << "</ProductsParameters></parameters></SyncUpdates></s:Body></s:Envelope>";
+    return os.str();
+}
+
+std::optional<std::string> parse_fe3_cookie(const std::string& soap_xml) {
+    auto cookie = extract_tag_content(soap_xml, "EncryptedData");
+    if (!cookie || cookie->empty()) return std::nullopt;
+    return xml_unescape_basic(*cookie);
+}
+
+std::vector<Fe3UpdateRevision> parse_fe3_sync_revisions(const std::string& soap_xml, Arch filter_arch) {
+    std::vector<Fe3UpdateRevision> results;
+    // FE3 embeds update fragments HTML-escaped inside <Xml> elements.
+    const std::string unescaped = xml_unescape_basic(soap_xml);
+
+    size_t pos = 0;
+    while (true) {
+        size_t next_pos = 0;
+        auto block = extract_tag_content(unescaped, "UpdateInfo", pos, &next_pos);
+        if (!block) break;
+        pos = next_pos;
+
+        // Look for <UpdateIdentity UpdateID="..." RevisionNumber="..."/>
+        size_t id_tag = block->find("<UpdateIdentity");
+        if (id_tag == std::string::npos) continue;
+        size_t id_end = block->find('>', id_tag);
+        if (id_end == std::string::npos) continue;
+        std::string id_elem = block->substr(id_tag, id_end - id_tag + 1);
+        auto uid = extract_attr(id_elem, "UpdateID");
+        auto rev = extract_attr(id_elem, "RevisionNumber");
+        if (!uid || !rev) continue;
+
+        // Extract PackageMoniker or FileName inside this fragment
+        std::string moniker;
+        size_t sd_tag = block->find("<SecuredFragment");
+        (void)sd_tag;
+        if (auto m = extract_attr(*block, "PackageMoniker")) {
+            moniker = *m;
+        }
+        std::string fname;
+        std::string sha256;
+        uint64_t size_bytes = 0;
+
+        size_t file_pos = block->find("<File ");
+        if (file_pos != std::string::npos) {
+            size_t file_end = block->find('>', file_pos);
+            if (file_end != std::string::npos) {
+                std::string ftag = block->substr(file_pos, file_end - file_pos + 1);
+                if (auto fn = extract_attr(ftag, "FileName")) fname = *fn;
+                if (auto dg = extract_attr(ftag, "Digest")) sha256 = *dg;
+                if (auto sz = extract_attr(ftag, "Size")) {
+                    try { size_bytes = std::stoull(*sz); } catch (...) {}
+                }
+            }
+        }
+
+        const std::string match_key = !fname.empty() ? fname : moniker;
+        if (!match_key.empty() && !package_matches_arch(match_key, filter_arch)) {
+            continue;
+        }
+
+        Fe3UpdateRevision item;
+        item.update_id = *uid;
+        item.revision_number = *rev;
+        item.package_moniker = moniker;
+        item.file_name = fname;
+        item.sha256_b64 = sha256;
+        item.size_bytes = size_bytes;
+        results.push_back(std::move(item));
+    }
+    return results;
+}
+
+uint64_t parse_cdn_url_expiry(const std::string& url) {
+    // Microsoft signed FE3 URLs contain query param P1=<unix_timestamp>
+    size_t pos = url.find("P1=");
+    if (pos == std::string::npos) pos = url.find("p1=");
+    if (pos == std::string::npos) return 0;
+    pos += 3;
+    size_t end = pos;
+    while (end < url.size() && std::isdigit(static_cast<unsigned char>(url[end]))) {
+        ++end;
+    }
+    if (end == pos) return 0;
+    try {
+        return std::stoull(url.substr(pos, end - pos));
+    } catch (...) {
+        return 0;
+    }
+}
+
+std::vector<Fe3DownloadFile> parse_fe3_download_urls(const std::string& soap_xml) {
+    std::vector<Fe3DownloadFile> files;
+    size_t pos = 0;
+    while (true) {
+        size_t next_pos = 0;
+        auto loc = extract_tag_content(soap_xml, "FileLocation", pos, &next_pos);
+        if (!loc) break;
+        pos = next_pos;
+
+        auto url = extract_tag_content(*loc, "Url");
+        auto digest = extract_tag_content(*loc, "FileDigest");
+        if (!url || url->empty()) continue;
+
+        Fe3DownloadFile f;
+        f.url = xml_unescape_basic(*url);
+        if (digest) f.digest_b64 = xml_unescape_basic(*digest);
+        f.expires_unix = parse_cdn_url_expiry(f.url);
+        // Derive filename from URL path before '?'
+        size_t q = f.url.find('?');
+        std::string path_only = (q == std::string::npos) ? f.url : f.url.substr(0, q);
+        size_t slash = path_only.rfind('/');
+        f.file_name = (slash == std::string::npos) ? path_only : path_only.substr(slash + 1);
+        files.push_back(std::move(f));
+    }
+    return files;
+}
+
+std::string build_intl_unattend_xml(const SyncOptions& opts, const std::string& keyboard_id) {
+    std::ostringstream os;
+    os << R"(<gs:GlobalizationServices xmlns:gs="urn:longhornGlobalizationUnattend">)" << "\n"
+       << "  <gs:UserList>\n"
+       << R"(    <gs:User UserID="Current" CopySettingsToDefaultUserAcct=")"
+       << (opts.copy_to_new_users ? "true" : "false")
+       << R"(" CopySettingsToSystemAcct=")"
+       << (opts.copy_to_welcome_screen ? "true" : "false")
+       << R"(" />)" << "\n"
+       << "  </gs:UserList>\n"
+       << "  <gs:MUILanguagePreferences>\n"
+       << R"(    <gs:MUILanguage Value=")" << xml_escape(opts.target_bcp47) << R"(" />)" << "\n";
+    if (!opts.fallback_bcp47.empty() && opts.fallback_bcp47 != opts.target_bcp47) {
+        os << R"(    <gs:MUIFallback Value=")" << xml_escape(opts.fallback_bcp47) << R"(" />)" << "\n";
+    }
+    os << "  </gs:MUILanguagePreferences>\n"
+       << "  <gs:UserLocale>\n"
+       << R"(    <gs:Locale Name=")" << xml_escape(opts.target_bcp47) << R"(" SetAsCurrent="true" />)" << "\n"
+       << "  </gs:UserLocale>\n";
+    if (opts.set_system_locale) {
+        os << R"(  <gs:SystemLocale Name=")" << xml_escape(opts.target_bcp47) << R"(" />)" << "\n";
+    }
+    if (opts.add_keyboard && !keyboard_id.empty()) {
+        os << "  <gs:InputPreferences>\n"
+           << R"(    <gs:InputLanguageID Action="add" ID=")" << xml_escape(keyboard_id)
+           << R"(" Default="true" />)" << "\n"
+           << "  </gs:InputPreferences>\n";
+    }
+    os << "</gs:GlobalizationServices>\n";
+    return os.str();
+}
+
+std::optional<std::string> parse_office_version_descriptor(const std::string& xml) {
+    // VersionDescriptor.xml contains: <Available Build="16.0.18324.20194" ... />
+    size_t pos = xml.find("<Available");
+    if (pos == std::string::npos) return std::nullopt;
+    size_t gt = xml.find('>', pos);
+    if (gt == std::string::npos) return std::nullopt;
+    return extract_attr(xml.substr(pos, gt - pos + 1), "Build");
+}
+
+std::vector<OfficeDeltaFile> build_office_language_delta_files(
+    const OfficeC2RInfo& office,
+    const std::string& culture,
+    uint32_t lcid,
+    bool proofing_only) {
+    std::vector<OfficeDeltaFile> out;
+    if (office.cdn_base_url.empty() || office.version.empty()) return out;
+
+    std::string base = office.cdn_base_url;
+    while (!base.empty() && base.back() == '/') base.pop_back();
+
+    const bool is_x86 = (to_lower_copy(office.platform) == "x86");
+    const std::string bits = is_x86 ? "32" : "64";
+    const std::string arch_name = is_x86 ? "x86" : "x64";
+    const std::string ver = office.version;
+    const std::string cult = to_lower_copy(culture);
+    const std::string lcid_str = std::to_string(lcid);
+
+    auto add = [&](const std::string& rel, const std::string& fname, bool required) {
+        OfficeDeltaFile f;
+        f.relative_path = rel;
+        f.url = base + "/office/data/" + rel;
+        f.file_name = fname;
+        f.required = required;
+        out.push_back(std::move(f));
+    };
+
+    // Version descriptor CAB + neutral metadata CABs
+    add("v" + bits + "_" + ver + ".cab", "v" + bits + "_" + ver + ".cab", true);
+    add(ver + "/i" + bits + "0.cab", "i" + bits + "0.cab", true);
+    add(ver + "/s" + bits + "0.cab", "s" + bits + "0.cab", true);
+
+    // Language-specific descriptor & resource CABs
+    add(ver + "/i" + bits + lcid_str + ".cab", "i" + bits + lcid_str + ".cab", true);
+    add(ver + "/s" + bits + lcid_str + ".cab", "s" + bits + lcid_str + ".cab", true);
+
+    // Language stream payload (.dat)
+    if (!proofing_only) {
+        add(ver + "/stream." + arch_name + "." + cult + ".dat",
+            "stream." + arch_name + "." + cult + ".dat", true);
+    } else {
+        // Proofing tools pull a compact subset; stream.<arch>.<cult>.dat or proofing cab
+        add(ver + "/stream." + arch_name + "." + cult + ".dat",
+            "stream." + arch_name + "." + cult + ".dat", false);
+    }
+
+    return out;
+}
+
+std::string build_office_c2r_add_cmdline(
+    const OfficeC2RInfo& office,
+    const std::string& local_cache_root,
+    const std::string& culture,
+    bool proofing_only,
+    bool force_app_shutdown) {
+    const std::string plat = office.platform.empty() ? "x64" : to_lower_copy(office.platform);
+    const std::string cult = to_lower_copy(culture);
+    const std::string product = proofing_only
+        ? ("ProofingTools.16_" + cult + "_x-none")
+        : ("LanguagePack.16_" + cult + "_x-none");
+
+    std::ostringstream os;
+    os << "scenario=install scenariosubtype=ODT";
+    if (!local_cache_root.empty()) {
+        os << " sourcetype=Local baseurl=\"" << local_cache_root << "\"";
+    } else if (!office.cdn_base_url.empty()) {
+        os << " sourcetype=CDN baseurl=\"" << office.cdn_base_url << "\"";
+    }
+    os << " platform=" << plat
+       << " version.16=" << (office.version.empty() ? "16.0" : office.version)
+       << " culture=" << cult
+       << " productstoadd=" << product
+       << " DisplayLevel=False"
+       << " forceappshutdown=" << (force_app_shutdown ? "True" : "False");
+    return os.str();
+}
+
+std::string build_office_c2r_remove_cmdline(
+    const std::string& product_id,
+    const std::string& culture,
+    bool force_app_shutdown) {
+    const std::string cult = to_lower_copy(culture);
+    std::ostringstream os;
+    os << "scenario=install scenariosubtype=ARP sourcetype=None"
+       << " productstoremove=" << product_id << ".16_" << cult << "_x-none"
+       << " culture=" << cult
+       << " version.16=16.0"
+       << " DisplayLevel=False"
+       << " forceappshutdown=" << (force_app_shutdown ? "True" : "False");
+    return os.str();
+}
+
+} // namespace ls

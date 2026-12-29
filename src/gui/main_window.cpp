@@ -1,0 +1,1178 @@
+#include "langswitch/gui.hpp"
+
+#include "langswitch/catalog.hpp"
+#include "langswitch/intl_sync.hpp"
+#include "langswitch/net_fe3.hpp"
+#include "langswitch/office_c2r.hpp"
+#include "langswitch/os_detect.hpp"
+#include "langswitch/sys_replace.hpp"
+
+#include <commctrl.h>
+#include <shellapi.h>
+#include <uxtheme.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <mutex>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace ls::gui {
+
+namespace {
+
+constexpr UINT WM_LS_LOG      = WM_APP + 1;
+constexpr UINT WM_LS_PROGRESS = WM_APP + 2;
+constexpr UINT WM_LS_REFRESH  = WM_APP + 3;
+
+enum ControlId : int {
+    IDC_BTN_ELEVATE      = 1001,
+    IDC_TAB_MAIN         = 1002,
+    IDC_EDIT_SEARCH      = 1003,
+    IDC_LIST_WIN         = 1004,
+    IDC_BTN_WIN_DL       = 1005,
+    IDC_BTN_WIN_PAUSE    = 1006,
+    IDC_BTN_WIN_CANCEL   = 1007,
+    IDC_BTN_WIN_APPLY    = 1008,
+    IDC_CHK_WELCOME      = 1010,
+    IDC_CHK_SYSLOCALE    = 1011,
+    IDC_CHK_FODS         = 1012,
+    IDC_CHK_OFFICE       = 1013,
+    IDC_CHK_WINRE        = 1014,
+    IDC_CHK_REMOVE_OLD   = 1015,
+
+    IDC_LIST_OFFICE      = 1020,
+    IDC_BTN_OFF_FULL     = 1021,
+    IDC_BTN_OFF_PROOF    = 1022,
+    IDC_BTN_OFF_REMOVE   = 1023,
+    IDC_CHK_OFF_FOLLOW   = 1024,
+
+    IDC_BTN_OPEN_CACHE   = 1030,
+    IDC_BTN_EXPORT_KIT   = 1031,
+    IDC_BTN_SYS_IFEO     = 1032,
+    IDC_BTN_SYS_DIRECT   = 1033,
+    IDC_BTN_SYS_RESTORE  = 1034,
+
+    IDC_EDIT_LOGS        = 1040,
+    IDC_BTN_CLEAR_LOGS   = 1041,
+    IDC_BTN_REFRESH_AUD  = 1042,
+
+    IDC_GLOBAL_PROGRESS  = 1050,
+    IDC_GLOBAL_STATUS    = 1051,
+};
+
+struct WinLangRow {
+    LanguageCatalogItem item;
+    LangInstallState state = LangInstallState::AvailableOnline;
+    int percent = 0;
+    double speed_mbps = 0.0;
+    std::string status_text = "Available Online (Microsoft CDN)";
+};
+
+struct OfficeLangRow {
+    LanguageCatalogItem item;
+    bool installed = false;
+    bool downloading = false;
+    int percent = 0;
+    std::string status_text = "Available on Office CDN";
+};
+
+struct AppState {
+    HWND hwnd = nullptr;
+    HINSTANCE hinst = nullptr;
+    UINT dpi = 96;
+    HFONT ui_font = nullptr;
+    HFONT bold_font = nullptr;
+    HFONT mono_font = nullptr;
+    ThemePalette theme;
+
+    OsInfo os;
+    OfficeAudit office;
+    SystemIntegrationStatus sys_status;
+    int active_tab = 0;
+
+    // Header labels
+    HWND lbl_os = nullptr;
+    HWND lbl_office = nullptr;
+    HWND btn_elevate = nullptr;
+    HWND tab_ctrl = nullptr;
+
+    // Tab 0: Windows
+    HWND edit_search = nullptr;
+    HWND list_win = nullptr;
+    HWND btn_win_dl = nullptr;
+    HWND btn_win_pause = nullptr;
+    HWND btn_win_cancel = nullptr;
+    HWND btn_win_apply = nullptr;
+    HWND chk_welcome = nullptr;
+    HWND chk_syslocale = nullptr;
+    HWND chk_fods = nullptr;
+    HWND chk_office = nullptr;
+    HWND chk_winre = nullptr;
+    HWND chk_remove_old = nullptr;
+
+    // Tab 1: Office
+    HWND list_office = nullptr;
+    HWND btn_off_full = nullptr;
+    HWND btn_off_proof = nullptr;
+    HWND btn_off_remove = nullptr;
+    HWND chk_off_follow = nullptr;
+
+    // Tab 2: Offline & System File Replacement
+    HWND lbl_cache_info = nullptr;
+    HWND btn_open_cache = nullptr;
+    HWND btn_export_kit = nullptr;
+    HWND lbl_sys_status = nullptr;
+    HWND btn_sys_ifeo = nullptr;
+    HWND btn_sys_direct = nullptr;
+    HWND btn_sys_restore = nullptr;
+
+    // Tab 3: Logs
+    HWND edit_logs = nullptr;
+    HWND btn_clear_logs = nullptr;
+    HWND btn_refresh_aud = nullptr;
+
+    // Bottom bar
+    HWND global_progress = nullptr;
+    HWND global_status = nullptr;
+
+    std::vector<WinLangRow> win_rows;
+    std::vector<size_t> visible_win_indices;
+    std::vector<OfficeLangRow> office_rows;
+
+    // Active background worker state
+    std::mutex worker_mu;
+    std::shared_ptr<DownloadControl> active_dl_ctrl;
+    std::string active_dl_tag;
+    std::atomic<bool> apply_cancel{false};
+    std::vector<std::thread> workers;
+};
+
+void post_log(HWND hwnd, const std::string& tag, const std::string& msg) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    std::time_t now = std::time(nullptr);
+    std::tm tm_buf{};
+    localtime_s(&tm_buf, &now);
+    char ts[16];
+    std::snprintf(ts, sizeof(ts), "%02d:%02d:%02d", tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec);
+    auto* payload = new std::string("[" + std::string(ts) + "] [" + tag + "] " + msg);
+    if (!PostMessageW(hwnd, WM_LS_LOG, 0, reinterpret_cast<LPARAM>(payload))) {
+        delete payload;
+    }
+}
+
+void post_progress(HWND hwnd, const ProgressEvent& ev) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    auto* payload = new ProgressEvent(ev);
+    if (!PostMessageW(hwnd, WM_LS_PROGRESS, 0, reinterpret_cast<LPARAM>(payload))) {
+        delete payload;
+    }
+}
+
+BOOL CALLBACK enum_set_font_proc(HWND child, LPARAM lp) {
+    SendMessageW(child, WM_SETFONT, static_cast<WPARAM>(lp), TRUE);
+    return TRUE;
+}
+
+void set_font_all(HWND parent, HFONT font) {
+    EnumChildWindows(parent, enum_set_font_proc, reinterpret_cast<LPARAM>(font));
+}
+
+void create_fonts(AppState& st) {
+    if (st.ui_font) DeleteObject(st.ui_font);
+    if (st.bold_font) DeleteObject(st.bold_font);
+    if (st.mono_font) DeleteObject(st.mono_font);
+
+    int h_ui = -scale_dpi(13, st.dpi);
+    int h_mono = -scale_dpi(12, st.dpi);
+    st.ui_font = CreateFontW(h_ui, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                             CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    st.bold_font = CreateFontW(h_ui, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                               DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                               CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    st.mono_font = CreateFontW(h_mono, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                               DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                               CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
+}
+
+void populate_audit_and_rows(AppState& st) {
+    st.os = detect_os_info();
+    st.office = detect_office_audit();
+    st.sys_status = inspect_system_integration();
+
+    // Update top OS header
+    std::ostringstream os_ss;
+    os_ss << "OS: " << st.os.product_name << " (Build " << st.os.build << "." << st.os.ubr
+          << ", " << arch_to_string(st.os.arch) << ")  |  Active: " << st.os.active_ui_lang
+          << "  |  " << (st.os.single_language_lock ? "Single Language (Clean Swap Mode)" : "Multi-Language Unlocked");
+#if defined(_WIN32) && !defined(_WIN64)
+    if (st.os.arch == Arch::X64 || st.os.arch == Arch::Arm64) {
+        os_ss << "  [WARN: 32-bit build on 64-bit OS — use LangSwitch-x64.exe for DISM]";
+    }
+#endif
+    SetWindowTextW(st.lbl_os, utf8_to_wide(os_ss.str()).c_str());
+
+    // Update Office header
+    std::ostringstream off_ss;
+    if (st.office.c2r.installed) {
+        off_ss << "Office C2R: " << st.office.c2r.version << " (" << st.office.c2r.platform
+               << ", " << st.office.c2r.channel_name << ")  |  Products: ";
+        for (size_t i = 0; i < st.office.c2r.product_release_ids.size(); ++i) {
+            if (i > 0) off_ss << ", ";
+            off_ss << st.office.c2r.product_release_ids[i];
+        }
+    } else if (!st.office.legacy_msi.empty()) {
+        off_ss << "Office Legacy MSI: " << st.office.legacy_msi.front().display_name;
+    } else {
+        off_ss << "Office: Not detected (Click-to-Run or MSI)";
+    }
+    SetWindowTextW(st.lbl_office, utf8_to_wide(off_ss.str()).c_str());
+
+    if (st.os.is_elevated) {
+        SetWindowTextW(st.btn_elevate, L"Administrator");
+        EnableWindow(st.btn_elevate, FALSE);
+        SendMessageW(st.btn_elevate, BCM_SETSHIELD, 0, FALSE);
+    } else {
+        SetWindowTextW(st.btn_elevate, L"Elevate (UAC)");
+        EnableWindow(st.btn_elevate, TRUE);
+        SendMessageW(st.btn_elevate, BCM_SETSHIELD, 0, TRUE);
+    }
+
+    if (st.os.single_language_lock) {
+        SendMessageW(st.chk_remove_old, BM_SETCHECK, BST_CHECKED, 0);
+        SetWindowTextW(st.chk_remove_old, L"Remove Old Pack After Verify (Required for Single Language)");
+    }
+
+    // Populate Windows language rows
+    st.win_rows.clear();
+    const std::string cache_root = get_cache_root_dir();
+    for (const auto& item : get_language_catalog()) {
+        WinLangRow row;
+        row.item = item;
+        bool is_active = (_stricmp(item.bcp47.c_str(), st.os.active_ui_lang.c_str()) == 0);
+        bool is_installed = is_active;
+        for (const auto& inst : st.os.installed_ui_langs) {
+            if (_stricmp(inst.c_str(), item.bcp47.c_str()) == 0) {
+                is_installed = true;
+                break;
+            }
+        }
+        std::filesystem::path lxp_cache = std::filesystem::path(cache_root) / "LXP" / item.bcp47;
+        std::filesystem::path cbs_cache = std::filesystem::path(cache_root) / "CBS" / item.bcp47;
+        bool is_cached = (std::filesystem::exists(lxp_cache) && !std::filesystem::is_empty(lxp_cache)) ||
+                         (std::filesystem::exists(cbs_cache) && !std::filesystem::is_empty(cbs_cache));
+
+        if (is_active) {
+            row.state = LangInstallState::Active;
+            row.percent = 100;
+            row.status_text = "Active Display Language";
+        } else if (is_installed) {
+            row.state = LangInstallState::Installed;
+            row.percent = 100;
+            row.status_text = "Installed (Ready to Apply)";
+        } else if (is_cached) {
+            row.state = LangInstallState::CachedVerified;
+            row.percent = 100;
+            row.status_text = "Cached & Verified (Ready to Install)";
+        } else {
+            row.state = LangInstallState::AvailableOnline;
+            row.percent = 0;
+            row.status_text = "Available Online (Microsoft Official CDN)";
+        }
+        st.win_rows.push_back(std::move(row));
+    }
+
+    // Populate Office language rows
+    st.office_rows.clear();
+    for (const auto& item : get_language_catalog()) {
+        OfficeLangRow r;
+        r.item = item;
+        for (const auto& c : st.office.c2r.installed_cultures) {
+            if (_stricmp(c.c_str(), item.office_culture.c_str()) == 0) {
+                r.installed = true;
+                r.percent = 100;
+                r.status_text = "Installed in Office C2R";
+                break;
+            }
+        }
+        if (!st.office.c2r.installed) {
+            r.status_text = "Office C2R not installed";
+        }
+        st.office_rows.push_back(std::move(r));
+    }
+
+    SendMessageW(st.chk_off_follow, BM_SETCHECK, st.office.c2r.follow_system_ui ? BST_CHECKED : BST_UNCHECKED, 0);
+
+    std::wstring cache_msg = L"Inline Verified Cache Folder:\r\n" + utf8_to_wide(cache_root) +
+                             L"\r\nDownloaded Windows LXPs, CBS CABs, and Office C2R delta packs are verified via BCrypt SHA-256 + WinVerifyTrust.";
+    SetWindowTextW(st.lbl_cache_info, cache_msg.c_str());
+
+    std::ostringstream sys_ss;
+    sys_ss << "System File Integration (Replace Windows lpksetup.exe with LangSwitch):\r\n"
+           << "Target: " << st.sys_status.system_lpksetup_path << "\r\n"
+           << "Status: ";
+    if (st.sys_status.direct_replaced) {
+        sys_ss << "DIRECTLY REPLACED by LangSwitch (Backup: " << st.sys_status.backup_path
+               << ", SHA-256=" << st.sys_status.backup_sha256.substr(0, 16) << "...)";
+    } else if (st.sys_status.ifeo_active) {
+        sys_ss << "IFEO INTERCEPTION ACTIVE (SFC-Clean) -> " << st.sys_status.ifeo_target;
+    } else {
+        sys_ss << "Original Microsoft lpksetup.exe (Not replaced)";
+    }
+    SetWindowTextW(st.lbl_sys_status, utf8_to_wide(sys_ss.str()).c_str());
+}
+
+void rebuild_win_listview(AppState& st) {
+    wchar_t qbuf[128]{};
+    GetWindowTextW(st.edit_search, qbuf, 128);
+    std::string q = wide_to_utf8(qbuf);
+    std::transform(q.begin(), q.end(), q.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+
+    ListView_DeleteAllItems(st.list_win);
+    st.visible_win_indices.clear();
+
+    for (size_t i = 0; i < st.win_rows.size(); ++i) {
+        const auto& row = st.win_rows[i];
+        if (!q.empty()) {
+            std::string hay = row.item.bcp47 + " " + row.item.display_name;
+            std::transform(hay.begin(), hay.end(), hay.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (hay.find(q) == std::string::npos) continue;
+        }
+        int idx = static_cast<int>(st.visible_win_indices.size());
+        st.visible_win_indices.push_back(i);
+
+        std::wstring col0 = utf8_to_wide(row.item.display_name + " (" + row.item.bcp47 + ")");
+        std::wstring col1 = (st.os.family == OsFamily::Win8 || st.os.family == OsFamily::Win81)
+            ? L"CBS LP" : L"CBS + LXP + FOD";
+        std::wstring col2 = utf8_to_wide(std::to_string(row.item.est_os_mb) + " MB");
+        std::wstring col3 = utf8_to_wide(row.status_text);
+
+        LVITEMW lvi{};
+        lvi.mask = LVIF_TEXT | LVIF_PARAM;
+        lvi.iItem = idx;
+        lvi.pszText = const_cast<LPWSTR>(col0.c_str());
+        lvi.lParam = static_cast<LPARAM>(i);
+        ListView_InsertItem(st.list_win, &lvi);
+        ListView_SetItemText(st.list_win, idx, 1, const_cast<LPWSTR>(col1.c_str()));
+        ListView_SetItemText(st.list_win, idx, 2, const_cast<LPWSTR>(col2.c_str()));
+        ListView_SetItemText(st.list_win, idx, 3, const_cast<LPWSTR>(col3.c_str()));
+    }
+}
+
+void rebuild_office_listview(AppState& st) {
+    ListView_DeleteAllItems(st.list_office);
+    for (size_t i = 0; i < st.office_rows.size(); ++i) {
+        const auto& r = st.office_rows[i];
+        std::wstring c0 = utf8_to_wide(r.item.display_name + " (" + r.item.office_culture + ")");
+        std::wstring c1 = utf8_to_wide(std::to_string(r.item.est_office_full_mb) + " MB");
+        std::wstring c2 = utf8_to_wide(std::to_string(r.item.est_office_proof_mb) + " MB");
+        std::wstring c3 = utf8_to_wide(r.status_text);
+
+        LVITEMW lvi{};
+        lvi.mask = LVIF_TEXT | LVIF_PARAM;
+        lvi.iItem = static_cast<int>(i);
+        lvi.pszText = const_cast<LPWSTR>(c0.c_str());
+        lvi.lParam = static_cast<LPARAM>(i);
+        ListView_InsertItem(st.list_office, &lvi);
+        ListView_SetItemText(st.list_office, static_cast<int>(i), 1, const_cast<LPWSTR>(c1.c_str()));
+        ListView_SetItemText(st.list_office, static_cast<int>(i), 2, const_cast<LPWSTR>(c2.c_str()));
+        ListView_SetItemText(st.list_office, static_cast<int>(i), 3, const_cast<LPWSTR>(c3.c_str()));
+    }
+}
+
+void show_active_tab(AppState& st) {
+    const bool t0 = (st.active_tab == 0);
+    const bool t1 = (st.active_tab == 1);
+    const bool t2 = (st.active_tab == 2);
+    const bool t3 = (st.active_tab == 3);
+
+    ShowWindow(st.edit_search,    t0 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.list_win,       t0 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.btn_win_dl,     t0 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.btn_win_pause,  t0 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.btn_win_cancel, t0 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.btn_win_apply,  t0 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.chk_welcome,    t0 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.chk_syslocale,  t0 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.chk_fods,       t0 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.chk_office,     t0 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.chk_winre,      t0 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.chk_remove_old, t0 ? SW_SHOW : SW_HIDE);
+
+    ShowWindow(st.list_office,    t1 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.btn_off_full,   t1 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.btn_off_proof,  t1 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.btn_off_remove, t1 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.chk_off_follow, t1 ? SW_SHOW : SW_HIDE);
+
+    ShowWindow(st.lbl_cache_info, t2 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.btn_open_cache, t2 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.btn_export_kit, t2 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.lbl_sys_status, t2 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.btn_sys_ifeo,   t2 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.btn_sys_direct, t2 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.btn_sys_restore,t2 ? SW_SHOW : SW_HIDE);
+
+    ShowWindow(st.edit_logs,      t3 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.btn_clear_logs, t3 ? SW_SHOW : SW_HIDE);
+    ShowWindow(st.btn_refresh_aud,t3 ? SW_SHOW : SW_HIDE);
+}
+
+void layout_controls(AppState& st, int w, int h) {
+    const int pad = scale_dpi(12, st.dpi);
+    const int hdr_h = scale_dpi(22, st.dpi);
+    const int btn_h = scale_dpi(28, st.dpi);
+    const int elev_w = scale_dpi(126, st.dpi);
+
+    MoveWindow(st.lbl_os, pad, pad, w - pad * 3 - elev_w, hdr_h, TRUE);
+    MoveWindow(st.lbl_office, pad, pad + hdr_h + scale_dpi(2, st.dpi), w - pad * 3 - elev_w, hdr_h, TRUE);
+    MoveWindow(st.btn_elevate, w - pad - elev_w, pad + scale_dpi(6, st.dpi), elev_w, btn_h, TRUE);
+
+    const int tab_y = pad * 2 + hdr_h * 2 + scale_dpi(4, st.dpi);
+    const int bottom_h = scale_dpi(54, st.dpi);
+    const int tab_h = std::max(scale_dpi(200, st.dpi), h - tab_y - bottom_h - pad);
+    MoveWindow(st.tab_ctrl, pad, tab_y, w - pad * 2, tab_h, TRUE);
+
+    RECT inner{pad, tab_y, w - pad, tab_y + tab_h};
+    TabCtrl_AdjustRect(st.tab_ctrl, FALSE, &inner);
+    const int ix = inner.left + scale_dpi(8, st.dpi);
+    const int iy = inner.top + scale_dpi(8, st.dpi);
+    const int iw = std::max(100, static_cast<int>(inner.right - inner.left) - scale_dpi(16, st.dpi));
+    const int ih = std::max(100, static_cast<int>(inner.bottom - inner.top) - scale_dpi(16, st.dpi));
+
+    // Tab 0: Windows
+    const int search_h = scale_dpi(24, st.dpi);
+    const int chk_area_h = scale_dpi(58, st.dpi);
+    const int list_h = std::max(scale_dpi(100, st.dpi), ih - search_h - btn_h - chk_area_h - scale_dpi(24, st.dpi));
+    MoveWindow(st.edit_search, ix, iy, std::min(scale_dpi(340, st.dpi), iw), search_h, TRUE);
+    MoveWindow(st.list_win, ix, iy + search_h + scale_dpi(6, st.dpi), iw, list_h, TRUE);
+
+    int cy = iy + search_h + list_h + scale_dpi(12, st.dpi);
+    int col_w = iw / 3;
+    int chk_h = scale_dpi(22, st.dpi);
+    MoveWindow(st.chk_welcome,    ix,             cy, col_w - 6, chk_h, TRUE);
+    MoveWindow(st.chk_syslocale,  ix + col_w,     cy, col_w - 6, chk_h, TRUE);
+    MoveWindow(st.chk_fods,       ix + col_w * 2, cy, col_w - 6, chk_h, TRUE);
+    MoveWindow(st.chk_office,     ix,             cy + chk_h + 4, col_w - 6, chk_h, TRUE);
+    MoveWindow(st.chk_winre,      ix + col_w,     cy + chk_h + 4, col_w - 6, chk_h, TRUE);
+    MoveWindow(st.chk_remove_old, ix + col_w * 2, cy + chk_h + 4, col_w - 6, chk_h, TRUE);
+
+    int by = cy + chk_area_h;
+    int bw1 = scale_dpi(135, st.dpi);
+    int bw2 = scale_dpi(110, st.dpi);
+    int bw3 = scale_dpi(90, st.dpi);
+    int bw4 = scale_dpi(165, st.dpi);
+    MoveWindow(st.btn_win_dl,     ix, by, bw1, btn_h, TRUE);
+    MoveWindow(st.btn_win_pause,  ix + bw1 + 8, by, bw2, btn_h, TRUE);
+    MoveWindow(st.btn_win_cancel, ix + bw1 + bw2 + 16, by, bw3, btn_h, TRUE);
+    MoveWindow(st.btn_win_apply,  ix + iw - bw4, by, bw4, btn_h, TRUE);
+
+    // Tab 1: Office
+    int off_list_h = std::max(scale_dpi(100, st.dpi), ih - btn_h - chk_h - scale_dpi(18, st.dpi));
+    MoveWindow(st.chk_off_follow, ix, iy, iw, chk_h, TRUE);
+    MoveWindow(st.list_office, ix, iy + chk_h + 6, iw, off_list_h, TRUE);
+    int oby = iy + chk_h + off_list_h + 12;
+    MoveWindow(st.btn_off_full,   ix, oby, scale_dpi(170, st.dpi), btn_h, TRUE);
+    MoveWindow(st.btn_off_proof,  ix + scale_dpi(178, st.dpi), oby, scale_dpi(180, st.dpi), btn_h, TRUE);
+    MoveWindow(st.btn_off_remove, ix + iw - scale_dpi(140, st.dpi), oby, scale_dpi(140, st.dpi), btn_h, TRUE);
+
+    // Tab 2: Offline & System File Replacement
+    MoveWindow(st.lbl_cache_info, ix, iy, iw, scale_dpi(66, st.dpi), TRUE);
+    MoveWindow(st.btn_open_cache, ix, iy + scale_dpi(72, st.dpi), scale_dpi(160, st.dpi), btn_h, TRUE);
+    MoveWindow(st.btn_export_kit, ix + scale_dpi(168, st.dpi), iy + scale_dpi(72, st.dpi), scale_dpi(180, st.dpi), btn_h, TRUE);
+
+    int sy = iy + scale_dpi(120, st.dpi);
+    MoveWindow(st.lbl_sys_status,  ix, sy, iw, scale_dpi(72, st.dpi), TRUE);
+    MoveWindow(st.btn_sys_ifeo,    ix, sy + scale_dpi(78, st.dpi), scale_dpi(230, st.dpi), btn_h, TRUE);
+    MoveWindow(st.btn_sys_direct,  ix + scale_dpi(238, st.dpi), sy + scale_dpi(78, st.dpi), scale_dpi(255, st.dpi), btn_h, TRUE);
+    MoveWindow(st.btn_sys_restore, ix + scale_dpi(501, st.dpi), sy + scale_dpi(78, st.dpi), scale_dpi(180, st.dpi), btn_h, TRUE);
+
+    // Tab 3: Logs
+    int log_h = std::max(scale_dpi(100, st.dpi), ih - btn_h - scale_dpi(10, st.dpi));
+    MoveWindow(st.edit_logs, ix, iy, iw, log_h, TRUE);
+    MoveWindow(st.btn_refresh_aud, ix, iy + log_h + 8, scale_dpi(130, st.dpi), btn_h, TRUE);
+    MoveWindow(st.btn_clear_logs,  ix + scale_dpi(138, st.dpi), iy + log_h + 8, scale_dpi(100, st.dpi), btn_h, TRUE);
+
+    // Bottom global status + progress
+    int gy = h - bottom_h;
+    MoveWindow(st.global_status, pad, gy, w - pad * 2, scale_dpi(20, st.dpi), TRUE);
+    MoveWindow(st.global_progress, pad, gy + scale_dpi(22, st.dpi), w - pad * 2, scale_dpi(18, st.dpi), TRUE);
+}
+
+int selected_win_row_index(AppState& st) {
+    int sel = ListView_GetNextItem(st.list_win, -1, LVNI_SELECTED);
+    if (sel < 0 || static_cast<size_t>(sel) >= st.visible_win_indices.size()) return -1;
+    return static_cast<int>(st.visible_win_indices[sel]);
+}
+
+void start_inline_win_download(AppState& st) {
+    int row_idx = selected_win_row_index(st);
+    if (row_idx < 0) {
+        MessageBoxW(st.hwnd, L"Select a language row first.", L"LangSwitch", MB_ICONINFORMATION);
+        return;
+    }
+
+    auto& row = st.win_rows[row_idx];
+    auto ctrl = std::make_shared<DownloadControl>();
+    {
+        std::lock_guard<std::mutex> lk(st.worker_mu);
+        if (st.active_dl_ctrl && !st.active_dl_ctrl->cancelled.load()) {
+            MessageBoxW(st.hwnd, L"An inline download is already running. Pause or cancel it first.", L"LangSwitch", MB_ICONINFORMATION);
+            return;
+        }
+        st.active_dl_ctrl = ctrl;
+        st.active_dl_tag = row.item.bcp47;
+    }
+
+    row.state = LangInstallState::Downloading;
+    row.percent = 0;
+    row.status_text = "Resolving Microsoft CDN (CBS + LXP)...";
+    rebuild_win_listview(st);
+
+    LanguageCatalogItem item_copy = row.item;
+    OsInfo os_copy = st.os;
+    HWND hwnd = st.hwnd;
+
+    st.workers.emplace_back([&st, hwnd, item_copy, os_copy, ctrl]() {
+        std::string err;
+        auto on_log = [hwnd](const std::string& tag, const std::string& msg) {
+            post_log(hwnd, tag, msg);
+        };
+        auto on_prog = [hwnd](const ProgressEvent& ev) {
+            post_progress(hwnd, ev);
+        };
+
+        bool ok = false;
+        std::string cbs_path, cbs_err;
+        if (download_cbs_lp_inline(item_copy, os_copy, *ctrl, cbs_path, on_prog, on_log, cbs_err)) {
+            ok = true;
+            on_log("CBS", "Cached CBS pack: " + cbs_path);
+        } else {
+            on_log("CBS", cbs_err);
+            err = cbs_err;
+        }
+
+        if (!ctrl->cancelled.load() &&
+            (os_copy.family == OsFamily::Win10Modern || os_copy.family == OsFamily::Win11)) {
+            std::vector<std::string> cached_lxp;
+            std::string lxp_err;
+            if (download_lxp_inline(item_copy, os_copy, *ctrl, cached_lxp, on_prog, on_log, lxp_err)) {
+                ok = true;
+            } else if (!ok) {
+                err = lxp_err;
+            }
+        }
+
+        ProgressEvent done_ev;
+        done_ev.tag = item_copy.bcp47;
+        done_ev.stage = "WIN_DL";
+        done_ev.done = true;
+        done_ev.failed = !ok;
+        done_ev.percent = ok ? 100 : 0;
+        done_ev.message = ok ? "Cached & Verified (Ready to Install)" : ("Error: " + err);
+        post_progress(hwnd, done_ev);
+
+        std::lock_guard<std::mutex> lk(st.worker_mu);
+        if (st.active_dl_ctrl == ctrl) {
+            st.active_dl_ctrl.reset();
+            st.active_dl_tag.clear();
+        }
+    });
+}
+
+void start_apply_selected(AppState& st) {
+    int row_idx = selected_win_row_index(st);
+    if (row_idx < 0) {
+        MessageBoxW(st.hwnd, L"Select a target language to apply.", L"LangSwitch", MB_ICONINFORMATION);
+        return;
+    }
+    if (!st.os.is_elevated) {
+        int res = MessageBoxW(st.hwnd,
+            L"Applying Windows & Office language changes requires Administrator privileges.\n\nRelaunch LangSwitch elevated now?",
+            L"Elevation Required", MB_YESNO | MB_ICONQUESTION);
+        if (res == IDYES) {
+            if (relaunch_elevated()) PostQuitMessage(0);
+        }
+        return;
+    }
+
+    SyncOptions opts;
+    opts.target_bcp47 = st.win_rows[row_idx].item.bcp47;
+    opts.fallback_bcp47 = st.os.active_ui_lang;
+    opts.copy_to_welcome_screen = (SendMessageW(st.chk_welcome, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    opts.copy_to_new_users = opts.copy_to_welcome_screen;
+    opts.set_system_locale = (SendMessageW(st.chk_syslocale, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    opts.install_basic_fods = (SendMessageW(st.chk_fods, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    opts.sync_office_ui = (SendMessageW(st.chk_office, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    opts.localize_winre = (SendMessageW(st.chk_winre, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    opts.remove_old_language = (SendMessageW(st.chk_remove_old, BM_GETCHECK, 0, 0) == BST_CHECKED);
+
+    st.apply_cancel.store(false);
+    EnableWindow(st.btn_win_apply, FALSE);
+
+    OsInfo os_copy = st.os;
+    OfficeAudit off_copy = st.office;
+    HWND hwnd = st.hwnd;
+
+    st.workers.emplace_back([&st, hwnd, opts, os_copy, off_copy]() {
+        std::string err;
+        auto on_log = [hwnd](const std::string& tag, const std::string& msg) { post_log(hwnd, tag, msg); };
+        auto on_prog = [hwnd](const ProgressEvent& ev) { post_progress(hwnd, ev); };
+
+        bool ok = execute_full_language_switch(opts, os_copy, off_copy, st.apply_cancel, on_prog, on_log, err);
+        ProgressEvent fin;
+        fin.tag = "GLOBAL";
+        fin.stage = "APPLY";
+        fin.done = true;
+        fin.failed = !ok;
+        fin.percent = ok ? 100 : 0;
+        fin.message = ok
+            ? ("Complete! Switched to " + opts.target_bcp47 + ". Reboot Windows to finish.")
+            : ("Apply failed: " + err);
+        post_progress(hwnd, fin);
+        PostMessageW(hwnd, WM_LS_REFRESH, 0, 0);
+    });
+}
+
+void start_office_inline(AppState& st, bool proofing_only) {
+    int sel = ListView_GetNextItem(st.list_office, -1, LVNI_SELECTED);
+    if (sel < 0 || static_cast<size_t>(sel) >= st.office_rows.size()) {
+        MessageBoxW(st.hwnd, L"Select an Office language row first.", L"LangSwitch", MB_ICONINFORMATION);
+        return;
+    }
+    if (!st.office.c2r.installed) {
+        MessageBoxW(st.hwnd, L"Microsoft Office Click-to-Run was not detected on this PC.", L"LangSwitch", MB_ICONWARNING);
+        return;
+    }
+
+    auto running = find_running_office_apps();
+    if (!running.empty()) {
+        std::string msg = "Please save work and close Office apps before installing language packs:\n";
+        for (const auto& r : running) msg += "  - " + r + "\n";
+        MessageBoxW(st.hwnd, utf8_to_wide(msg).c_str(), L"Office Apps Running", MB_ICONWARNING);
+        return;
+    }
+
+    auto item_copy = st.office_rows[sel].item;
+    auto off_copy = st.office.c2r;
+    auto ctrl = std::make_shared<DownloadControl>();
+    HWND hwnd = st.hwnd;
+
+    st.office_rows[sel].downloading = true;
+    st.office_rows[sel].status_text = "Downloading Office CDN delta CAB/DAT...";
+    rebuild_office_listview(st);
+
+    st.workers.emplace_back([hwnd, item_copy, off_copy, proofing_only, ctrl]() {
+        std::string cache_root;
+        std::string err;
+        auto on_log = [hwnd](const std::string& tag, const std::string& msg) { post_log(hwnd, tag, msg); };
+        auto on_prog = [hwnd](const ProgressEvent& ev) { post_progress(hwnd, ev); };
+
+        bool ok = download_office_language_inline(off_copy, item_copy, proofing_only, *ctrl, cache_root, on_prog, on_log, err);
+        if (ok) {
+            ok = install_office_language_from_cache(off_copy, cache_root, item_copy.office_culture, proofing_only, false, on_log, err);
+        }
+
+        ProgressEvent ev;
+        ev.tag = "OFFICE:" + item_copy.office_culture;
+        ev.stage = "OFFICE";
+        ev.done = true;
+        ev.failed = !ok;
+        ev.percent = ok ? 100 : 0;
+        ev.message = ok ? "Office language pack installed cleanly." : ("Office error: " + err);
+        post_progress(hwnd, ev);
+        PostMessageW(hwnd, WM_LS_REFRESH, 0, 0);
+    });
+}
+
+// Custom-draw inline progress bar inside SysListView32 column 3!
+LRESULT handle_listview_customdraw(AppState& st, LPNMLVCUSTOMDRAW cd) {
+    switch (cd->nmcd.dwDrawStage) {
+        case CDDS_PREPAINT:
+            return CDRF_NOTIFYITEMDRAW;
+        case CDDS_ITEMPREPAINT:
+            return CDRF_NOTIFYSUBITEMDRAW;
+        case CDDS_SUBITEM | CDDS_ITEMPREPAINT: {
+            if (cd->iSubItem == 3) {
+                size_t row_idx = static_cast<size_t>(cd->nmcd.lItemlParam);
+                if (row_idx < st.win_rows.size()) {
+                    const auto& row = st.win_rows[row_idx];
+                    if (row.state == LangInstallState::Downloading || row.state == LangInstallState::Paused) {
+                        RECT rc{};
+                        ListView_GetSubItemRect(st.list_win, static_cast<int>(cd->nmcd.dwItemSpec), 3, LVIR_BOUNDS, &rc);
+                        HDC hdc = cd->nmcd.hdc;
+                        FillRect(hdc, &rc, st.theme.surface_brush);
+
+                        RECT bar = rc;
+                        InflateRect(&bar, -scale_dpi(4, st.dpi), -scale_dpi(3, st.dpi));
+                        HBRUSH track = CreateSolidBrush(st.theme.border);
+                        FrameRect(hdc, &bar, track);
+                        DeleteObject(track);
+
+                        RECT fill = bar;
+                        InflateRect(&fill, -1, -1);
+                        int full_w = fill.right - fill.left;
+                        fill.right = fill.left + (full_w * std::clamp(row.percent, 0, 100)) / 100;
+                        HBRUSH acc = CreateSolidBrush(row.state == LangInstallState::Paused ? st.theme.warning : st.theme.accent);
+                        FillRect(hdc, &fill, acc);
+                        DeleteObject(acc);
+
+                        SetBkMode(hdc, TRANSPARENT);
+                        SetTextColor(hdc, st.theme.text);
+                        std::wstring label = utf8_to_wide(row.status_text);
+                        DrawTextW(hdc, label.c_str(), -1, &bar, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                        return CDRF_SKIPDEFAULT;
+                    }
+                }
+            }
+            cd->clrText = st.theme.text;
+            cd->clrTextBk = st.theme.surface;
+            return CDRF_DODEFAULT;
+        }
+        default:
+            return CDRF_DODEFAULT;
+    }
+}
+
+LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* st = reinterpret_cast<AppState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+
+    switch (msg) {
+        case WM_CREATE: {
+            auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+            st = static_cast<AppState*>(cs->lpCreateParams);
+            st->hwnd = hwnd;
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
+
+            st->dpi = get_window_dpi_compat(hwnd);
+            apply_window_theme(hwnd, st->theme);
+            create_fonts(*st);
+
+            st->lbl_os = CreateWindowExW(0, L"STATIC", L"Detecting Windows...",
+                WS_CHILD | WS_VISIBLE | SS_ENDELLIPSIS, 0, 0, 0, 0, hwnd, nullptr, st->hinst, nullptr);
+            st->lbl_office = CreateWindowExW(0, L"STATIC", L"Detecting Office...",
+                WS_CHILD | WS_VISIBLE | SS_ENDELLIPSIS, 0, 0, 0, 0, hwnd, nullptr, st->hinst, nullptr);
+            st->btn_elevate = CreateWindowExW(0, L"BUTTON", L"Elevate (UAC)",
+                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_ELEVATE)), st->hinst, nullptr);
+
+            st->tab_ctrl = CreateWindowExW(0, WC_TABCONTROLW, L"",
+                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_TAB_MAIN)), st->hinst, nullptr);
+
+            const wchar_t* tabs[] = { L"Windows Languages", L"Office (UI & Proofing)", L"Offline & System Replace", L"Health & Live Logs" };
+            for (int i = 0; i < 4; ++i) {
+                TCITEMW ti{};
+                ti.mask = TCIF_TEXT;
+                ti.pszText = const_cast<LPWSTR>(tabs[i]);
+                TabCtrl_InsertItem(st->tab_ctrl, i, &ti);
+            }
+
+            // Tab 0 controls
+            st->edit_search = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_EDIT_SEARCH)), st->hinst, nullptr);
+            SendMessageW(st->edit_search, EM_SETCUEBANNER, FALSE, reinterpret_cast<LPARAM>(L"Filter languages (e.g. French, ja-JP, Spanish)..."));
+
+            st->list_win = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+                WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+                0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_LIST_WIN)), st->hinst, nullptr);
+            ListView_SetExtendedListViewStyle(st->list_win, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_GRIDLINES);
+            ListView_SetBkColor(st->list_win, st->theme.surface);
+            ListView_SetTextBkColor(st->list_win, st->theme.surface);
+            ListView_SetTextColor(st->list_win, st->theme.text);
+
+            auto add_col = [&](HWND lv, int col, const wchar_t* title, int w_px) {
+                LVCOLUMNW c{};
+                c.mask = LVCF_TEXT | LVCF_WIDTH;
+                c.pszText = const_cast<LPWSTR>(title);
+                c.cx = scale_dpi(w_px, st->dpi);
+                ListView_InsertColumn(lv, col, &c);
+            };
+            add_col(st->list_win, 0, L"Language", 230);
+            add_col(st->list_win, 1, L"Stack", 115);
+            add_col(st->list_win, 2, L"Est. Size", 80);
+            add_col(st->list_win, 3, L"Inline Status / Progress", 310);
+
+            st->chk_welcome = CreateWindowExW(0, L"BUTTON", L"Welcome Screen & New Users",
+                WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHK_WELCOME)), st->hinst, nullptr);
+            st->chk_syslocale = CreateWindowExW(0, L"BUTTON", L"Non-Unicode System Locale",
+                WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHK_SYSLOCALE)), st->hinst, nullptr);
+            st->chk_fods = CreateWindowExW(0, L"BUTTON", L"Basic Typing & Fonts FODs",
+                WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHK_FODS)), st->hinst, nullptr);
+            st->chk_office = CreateWindowExW(0, L"BUTTON", L"Also Sync Office UI",
+                WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHK_OFFICE)), st->hinst, nullptr);
+            st->chk_winre = CreateWindowExW(0, L"BUTTON", L"Localize WinRE (winre.wim)",
+                WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHK_WINRE)), st->hinst, nullptr);
+            st->chk_remove_old = CreateWindowExW(0, L"BUTTON", L"Remove Old Language Pack",
+                WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHK_REMOVE_OLD)), st->hinst, nullptr);
+
+            SendMessageW(st->chk_welcome, BM_SETCHECK, BST_CHECKED, 0);
+            SendMessageW(st->chk_syslocale, BM_SETCHECK, BST_CHECKED, 0);
+            SendMessageW(st->chk_fods, BM_SETCHECK, BST_CHECKED, 0);
+            SendMessageW(st->chk_office, BM_SETCHECK, BST_CHECKED, 0);
+
+            st->btn_win_dl = CreateWindowExW(0, L"BUTTON", L"Download Inline",
+                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_WIN_DL)), st->hinst, nullptr);
+            st->btn_win_pause = CreateWindowExW(0, L"BUTTON", L"Pause / Resume",
+                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_WIN_PAUSE)), st->hinst, nullptr);
+            st->btn_win_cancel = CreateWindowExW(0, L"BUTTON", L"Cancel",
+                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_WIN_CANCEL)), st->hinst, nullptr);
+            st->btn_win_apply = CreateWindowExW(0, L"BUTTON", L"Apply & Sync Selected",
+                WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_WIN_APPLY)), st->hinst, nullptr);
+
+            // Tab 1: Office
+            st->chk_off_follow = CreateWindowExW(0, L"BUTTON", L"Match Microsoft Windows Display Language (FollowSystemUI=1)",
+                WS_CHILD | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_CHK_OFF_FOLLOW)), st->hinst, nullptr);
+            st->list_office = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+                WS_CHILD | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+                0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_LIST_OFFICE)), st->hinst, nullptr);
+            ListView_SetExtendedListViewStyle(st->list_office, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_GRIDLINES);
+            ListView_SetBkColor(st->list_office, st->theme.surface);
+            ListView_SetTextBkColor(st->list_office, st->theme.surface);
+            ListView_SetTextColor(st->list_office, st->theme.text);
+            add_col(st->list_office, 0, L"Office Language", 240);
+            add_col(st->list_office, 1, L"Full UI Size", 100);
+            add_col(st->list_office, 2, L"Proofing Only", 100);
+            add_col(st->list_office, 3, L"Status", 290);
+
+            st->btn_off_full = CreateWindowExW(0, L"BUTTON", L"+ Download Full UI Pack",
+                WS_CHILD | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_OFF_FULL)), st->hinst, nullptr);
+            st->btn_off_proof = CreateWindowExW(0, L"BUTTON", L"+ Download Proofing Only",
+                WS_CHILD | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_OFF_PROOF)), st->hinst, nullptr);
+            st->btn_off_remove = CreateWindowExW(0, L"BUTTON", L"Remove Language",
+                WS_CHILD | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_OFF_REMOVE)), st->hinst, nullptr);
+
+            // Tab 2: Offline & System File Replacement
+            st->lbl_cache_info = CreateWindowExW(0, L"STATIC", L"", WS_CHILD, 0, 0, 0, 0, hwnd, nullptr, st->hinst, nullptr);
+            st->btn_open_cache = CreateWindowExW(0, L"BUTTON", L"Open Cache Folder",
+                WS_CHILD | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_OPEN_CACHE)), st->hinst, nullptr);
+            st->btn_export_kit = CreateWindowExW(0, L"BUTTON", L"Write .langkit Manifest",
+                WS_CHILD | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_EXPORT_KIT)), st->hinst, nullptr);
+
+            st->lbl_sys_status = CreateWindowExW(0, L"STATIC", L"", WS_CHILD, 0, 0, 0, 0, hwnd, nullptr, st->hinst, nullptr);
+            st->btn_sys_ifeo = CreateWindowExW(0, L"BUTTON", L"Replace lpksetup (IFEO Hook - Safe)",
+                WS_CHILD | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_SYS_IFEO)), st->hinst, nullptr);
+            st->btn_sys_direct = CreateWindowExW(0, L"BUTTON", L"Replace System32\\lpksetup.exe Directly",
+                WS_CHILD | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_SYS_DIRECT)), st->hinst, nullptr);
+            st->btn_sys_restore = CreateWindowExW(0, L"BUTTON", L"Restore Original System Files",
+                WS_CHILD | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_SYS_RESTORE)), st->hinst, nullptr);
+
+            // Tab 3: Logs
+            st->edit_logs = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                WS_CHILD | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
+                0, 0, 0, 0, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_EDIT_LOGS)), st->hinst, nullptr);
+            st->btn_refresh_aud = CreateWindowExW(0, L"BUTTON", L"Re-Run Audit",
+                WS_CHILD | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_REFRESH_AUD)), st->hinst, nullptr);
+            st->btn_clear_logs = CreateWindowExW(0, L"BUTTON", L"Clear Logs",
+                WS_CHILD | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_CLEAR_LOGS)), st->hinst, nullptr);
+
+            // Bottom bar
+            st->global_status = CreateWindowExW(0, L"STATIC", L"Ready — select a language to download inline or apply.",
+                WS_CHILD | WS_VISIBLE | SS_ENDELLIPSIS, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_GLOBAL_STATUS)), st->hinst, nullptr);
+            st->global_progress = CreateWindowExW(0, PROGRESS_CLASSW, L"",
+                WS_CHILD | WS_VISIBLE | PBS_SMOOTH, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_GLOBAL_PROGRESS)), st->hinst, nullptr);
+            SendMessageW(st->global_progress, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
+
+            set_font_all(hwnd, st->ui_font);
+            SendMessageW(st->lbl_os, WM_SETFONT, reinterpret_cast<WPARAM>(st->bold_font), TRUE);
+            SendMessageW(st->edit_logs, WM_SETFONT, reinterpret_cast<WPARAM>(st->mono_font), TRUE);
+
+            populate_audit_and_rows(*st);
+            rebuild_win_listview(*st);
+            rebuild_office_listview(*st);
+            show_active_tab(*st);
+
+            post_log(hwnd, "AUDIT", st->os.product_name + " Build " + std::to_string(st->os.build) + "." + std::to_string(st->os.ubr));
+            post_log(hwnd, "AUDIT", st->os.single_language_lock ? "Kernel-MUI-Number-Allowed = 1 (Clean Swap Mode active)" : "Multi-language UI unlocked");
+            if (st->office.c2r.installed) {
+                post_log(hwnd, "OFFICE", "Click-to-Run " + st->office.c2r.version + " (" + st->office.c2r.platform + ", " + st->office.c2r.channel_name + ")");
+            }
+            return 0;
+        }
+
+        case WM_SIZE:
+            if (st) layout_controls(*st, LOWORD(lp), HIWORD(lp));
+            return 0;
+
+        case WM_DPICHANGED:
+            if (st) {
+                st->dpi = HIWORD(wp);
+                create_fonts(*st);
+                set_font_all(hwnd, st->ui_font);
+                SendMessageW(st->lbl_os, WM_SETFONT, reinterpret_cast<WPARAM>(st->bold_font), TRUE);
+                SendMessageW(st->edit_logs, WM_SETFONT, reinterpret_cast<WPARAM>(st->mono_font), TRUE);
+                const RECT* rc = reinterpret_cast<const RECT*>(lp);
+                SetWindowPos(hwnd, nullptr, rc->left, rc->top, rc->right - rc->left, rc->bottom - rc->top, SWP_NOZORDER | SWP_NOACTIVATE);
+            }
+            return 0;
+
+        case WM_CTLCOLORSTATIC:
+        case WM_CTLCOLORBTN:
+            if (st) {
+                HDC hdc = reinterpret_cast<HDC>(wp);
+                SetTextColor(hdc, st->theme.text);
+                SetBkColor(hdc, st->theme.bg);
+                return reinterpret_cast<LRESULT>(st->theme.bg_brush);
+            }
+            break;
+
+        case WM_ERASEBKGND:
+            if (st && st->theme.bg_brush) {
+                RECT rc{};
+                GetClientRect(hwnd, &rc);
+                FillRect(reinterpret_cast<HDC>(wp), &rc, st->theme.bg_brush);
+                return 1;
+            }
+            break;
+
+        case WM_NOTIFY:
+            if (st) {
+                auto* hdr = reinterpret_cast<NMHDR*>(lp);
+                if (hdr->idFrom == IDC_TAB_MAIN && hdr->code == TCN_SELCHANGE) {
+                    st->active_tab = TabCtrl_GetCurSel(st->tab_ctrl);
+                    show_active_tab(*st);
+                } else if (hdr->idFrom == IDC_LIST_WIN && hdr->code == NM_CUSTOMDRAW) {
+                    return handle_listview_customdraw(*st, reinterpret_cast<LPNMLVCUSTOMDRAW>(lp));
+                }
+            }
+            break;
+
+        case WM_COMMAND:
+            if (st) {
+                const int id = LOWORD(wp);
+                const int code = HIWORD(wp);
+                if (id == IDC_EDIT_SEARCH && code == EN_CHANGE) {
+                    rebuild_win_listview(*st);
+                } else if (id == IDC_BTN_ELEVATE) {
+                    if (relaunch_elevated()) PostQuitMessage(0);
+                } else if (id == IDC_BTN_WIN_DL) {
+                    start_inline_win_download(*st);
+                } else if (id == IDC_BTN_WIN_PAUSE) {
+                    std::lock_guard<std::mutex> lk(st->worker_mu);
+                    if (st->active_dl_ctrl) {
+                        bool now_paused = !st->active_dl_ctrl->paused.load();
+                        st->active_dl_ctrl->paused.store(now_paused);
+                        post_log(hwnd, "HTTP", now_paused ? "Download paused (.part preserved)." : "Download resumed via HTTP Range.");
+                    }
+                } else if (id == IDC_BTN_WIN_CANCEL) {
+                    std::lock_guard<std::mutex> lk(st->worker_mu);
+                    if (st->active_dl_ctrl) {
+                        st->active_dl_ctrl->cancelled.store(true);
+                        post_log(hwnd, "HTTP", "Download cancellation requested.");
+                    }
+                    st->apply_cancel.store(true);
+                } else if (id == IDC_BTN_WIN_APPLY) {
+                    start_apply_selected(*st);
+                } else if (id == IDC_BTN_OFF_FULL) {
+                    start_office_inline(*st, false);
+                } else if (id == IDC_BTN_OFF_PROOF) {
+                    start_office_inline(*st, true);
+                } else if (id == IDC_BTN_OFF_REMOVE) {
+                    int sel = ListView_GetNextItem(st->list_office, -1, LVNI_SELECTED);
+                    if (sel >= 0 && static_cast<size_t>(sel) < st->office_rows.size()) {
+                        std::string err;
+                        auto cult = st->office_rows[sel].item.office_culture;
+                        if (remove_office_language(st->office.c2r, cult, false,
+                                [hwnd](const std::string& t, const std::string& m) { post_log(hwnd, t, m); }, err)) {
+                            PostMessageW(hwnd, WM_LS_REFRESH, 0, 0);
+                        } else {
+                            MessageBoxW(hwnd, utf8_to_wide(err).c_str(), L"Office Remove Failed", MB_ICONERROR);
+                        }
+                    }
+                } else if (id == IDC_CHK_OFF_FOLLOW) {
+                    bool follow = (SendMessageW(st->chk_off_follow, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                    std::string err;
+                    set_office_language_preferences(st->office.c2r.client_culture, follow, err);
+                    post_log(hwnd, "OFFICE", follow ? "Set FollowSystemUI=1" : "Set FollowSystemUI=0");
+                } else if (id == IDC_BTN_OPEN_CACHE) {
+                    ShellExecuteW(hwnd, L"open", utf8_to_wide(get_cache_root_dir()).c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                } else if (id == IDC_BTN_EXPORT_KIT) {
+                    std::string snap, err;
+                    if (save_preflight_snapshot(st->os, st->office, snap, err)) {
+                        post_log(hwnd, "KIT", "Exported manifest snapshot: " + snap);
+                        MessageBoxW(hwnd, utf8_to_wide("Saved .langkit manifest snapshot:\n" + snap).c_str(),
+                                    L"LangSwitch", MB_ICONINFORMATION);
+                    }
+                } else if (id == IDC_BTN_SYS_IFEO || id == IDC_BTN_SYS_DIRECT || id == IDC_BTN_SYS_RESTORE) {
+                    if (!st->os.is_elevated) {
+                        int res = MessageBoxW(hwnd,
+                            L"Modifying Windows system file integration requires Administrator privileges.\n\nRelaunch LangSwitch elevated now?",
+                            L"Elevation Required", MB_YESNO | MB_ICONQUESTION);
+                        if (res == IDYES && relaunch_elevated()) PostQuitMessage(0);
+                        return 0;
+                    }
+                    std::string err;
+                    bool ok = false;
+                    auto on_log = [hwnd](const std::string& t, const std::string& m) { post_log(hwnd, t, m); };
+
+                    if (id == IDC_BTN_SYS_IFEO) {
+                        ok = install_lpksetup_replacement(SystemReplaceMode::IfeoHook, on_log, err);
+                    } else if (id == IDC_BTN_SYS_DIRECT) {
+                        int confirm = MessageBoxW(hwnd,
+                            L"This will back up Microsoft's original System32\\lpksetup.exe (with SHA-256 verification) to %ProgramData%\\LangSwitch\\Backups\\ and replace System32\\lpksetup.exe with LangSwitch.\n\nYou can revert anytime with 'Restore Original System Files'. Proceed?",
+                            L"Confirm Direct System File Replacement", MB_YESNO | MB_ICONWARNING);
+                        if (confirm != IDYES) return 0;
+                        ok = install_lpksetup_replacement(SystemReplaceMode::DirectFileReplace, on_log, err);
+                    } else {
+                        ok = restore_original_system_files(on_log, err);
+                    }
+
+                    if (ok) {
+                        populate_audit_and_rows(*st);
+                        MessageBoxW(hwnd, L"System file integration updated successfully.", L"LangSwitch", MB_ICONINFORMATION);
+                    } else {
+                        MessageBoxW(hwnd, utf8_to_wide(err).c_str(), L"System Integration Failed", MB_ICONERROR);
+                    }
+                } else if (id == IDC_BTN_CLEAR_LOGS) {
+                    SetWindowTextW(st->edit_logs, L"");
+                } else if (id == IDC_BTN_REFRESH_AUD) {
+                    populate_audit_and_rows(*st);
+                    rebuild_win_listview(*st);
+                    rebuild_office_listview(*st);
+                    post_log(hwnd, "AUDIT", "Refreshed Windows & Office state.");
+                }
+            }
+            break;
+
+        case WM_LS_LOG: {
+            auto* line = reinterpret_cast<std::string*>(lp);
+            if (st && line) {
+                int len = GetWindowTextLengthW(st->edit_logs);
+                SendMessageW(st->edit_logs, EM_SETSEL, len, len);
+                std::wstring wline = utf8_to_wide(*line + "\r\n");
+                SendMessageW(st->edit_logs, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(wline.c_str()));
+            }
+            delete line;
+            return 0;
+        }
+
+        case WM_LS_PROGRESS: {
+            auto* ev = reinterpret_cast<ProgressEvent*>(lp);
+            if (st && ev) {
+                SetWindowTextW(st->global_status, utf8_to_wide(ev->message).c_str());
+                SendMessageW(st->global_progress, PBM_SETPOS, std::clamp(ev->percent, 0, 100), 0);
+
+                // Update matching Windows language row inline progress bar
+                for (size_t i = 0; i < st->win_rows.size(); ++i) {
+                    if (_stricmp(st->win_rows[i].item.bcp47.c_str(), ev->tag.c_str()) == 0) {
+                        st->win_rows[i].percent = ev->percent;
+                        st->win_rows[i].speed_mbps = ev->speed_mbps;
+                        st->win_rows[i].status_text = ev->message;
+                        if (ev->done) {
+                            st->win_rows[i].state = ev->failed ? LangInstallState::AvailableOnline : LangInstallState::CachedVerified;
+                        } else {
+                            st->win_rows[i].state = (ev->stage == "PAUSED") ? LangInstallState::Paused : LangInstallState::Downloading;
+                        }
+                        InvalidateRect(st->list_win, nullptr, FALSE);
+                        break;
+                    }
+                }
+                if (ev->stage == "APPLY" && ev->done) {
+                    EnableWindow(st->btn_win_apply, TRUE);
+                }
+            }
+            delete ev;
+            return 0;
+        }
+
+        case WM_LS_REFRESH:
+            if (st) {
+                populate_audit_and_rows(*st);
+                rebuild_win_listview(*st);
+                rebuild_office_listview(*st);
+            }
+            return 0;
+
+        case WM_DESTROY:
+            if (st) {
+                {
+                    std::lock_guard<std::mutex> lk(st->worker_mu);
+                    if (st->active_dl_ctrl) st->active_dl_ctrl->cancelled.store(true);
+                }
+                st->apply_cancel.store(true);
+                for (auto& t : st->workers) {
+                    if (t.joinable()) t.join();
+                }
+                destroy_theme_palette(st->theme);
+                if (st->ui_font) DeleteObject(st->ui_font);
+                if (st->bold_font) DeleteObject(st->bold_font);
+                if (st->mono_font) DeleteObject(st->mono_font);
+            }
+            PostQuitMessage(0);
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+} // namespace
+
+int run_main_window(HINSTANCE hInstance, int nCmdShow) {
+    INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES | ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES};
+    InitCommonControlsEx(&icc);
+    init_app_dark_mode_support();
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = MainWndProc;
+    wc.hInstance = hInstance;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = L"LangSwitchMainWindow";
+    if (!RegisterClassExW(&wc)) return 1;
+
+    AppState state;
+    state.hinst = hInstance;
+
+    HWND hwnd = CreateWindowExW(
+        0,
+        wc.lpszClassName,
+        L"LangSwitch — Windows 8-11 & Office Language Manager",
+        WS_OVERLAPPEDWINDOW,
+        CW_USEDEFAULT, CW_USEDEFAULT, 920, 620,
+        nullptr, nullptr, hInstance, &state);
+    if (!hwnd) return 1;
+
+    ShowWindow(hwnd, nCmdShow);
+    UpdateWindow(hwnd);
+
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    return static_cast<int>(msg.wParam);
+}
+
+} // namespace ls::gui

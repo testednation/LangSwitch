@@ -1,0 +1,10 @@
+build/
+build-win64/
+build-win32/
+build-x64/
+build-x86/
+build-tests/
+*.user
+*.suo
+.vs/
+CMakeUserPresets.json

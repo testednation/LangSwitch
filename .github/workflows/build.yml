@@ -1,0 +1,39 @@
+name: Build LangSwitch (x64 & x86)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  windows-build:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            cmake_arch: x64
+            exe_name: LangSwitch-x64.exe
+          - arch: x86
+            cmake_arch: Win32
+            exe_name: LangSwitch-x86.exe
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure CMake (${{ matrix.arch }})
+        run: cmake -B build -G "Visual Studio 17 2022" -A ${{ matrix.cmake_arch }}
+
+      - name: Build Release (${{ matrix.arch }})
+        run: cmake --build build --config Release
+
+      - name: Run Unit Tests
+        run: ctest --test-dir build -C Release --output-on-failure
+
+      - name: Upload Artifact (${{ matrix.exe_name }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: LangSwitch-${{ matrix.arch }}
+          path: build/Release/${{ matrix.exe_name }}
