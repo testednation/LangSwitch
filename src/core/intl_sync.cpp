@@ -8,8 +8,10 @@
 #include "langswitch/xml_builders.hpp"
 
 #include <windows.h>
+#include <shlobj.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
@@ -29,6 +31,13 @@ std::string timestamp_slug() {
                   tm_buf.tm_year + 1900, tm_buf.tm_mon + 1, tm_buf.tm_mday,
                   tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec);
     return buf;
+}
+
+std::string to_lower_ascii(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
+    return s;
 }
 
 std::wstring build_reg_multi_sz(const std::string& first, const std::string& second) {
@@ -54,13 +63,83 @@ bool write_reg_multi_sz(HKEY root, const wchar_t* subkey, const wchar_t* value_n
     return r == ERROR_SUCCESS;
 }
 
-bool update_win10_user_profile_language_list(const std::string& target_bcp47, const std::string& fallback_bcp47) {
-    const std::wstring multi = build_reg_multi_sz(target_bcp47, fallback_bcp47);
+bool write_reg_sz(HKEY root, const wchar_t* subkey, const wchar_t* value_name, const std::wstring& val) {
+    HKEY hkey = nullptr;
+    if (RegCreateKeyExW(root, subkey, 0, nullptr, 0, KEY_WRITE, nullptr, &hkey, nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+    LONG r = RegSetValueExW(hkey, value_name, 0, REG_SZ,
+                            reinterpret_cast<const BYTE*>(val.c_str()),
+                            static_cast<DWORD>((val.size() + 1) * sizeof(wchar_t)));
+    RegCloseKey(hkey);
+    return r == ERROR_SUCCESS;
+}
+
+bool write_reg_dword(HKEY root, const wchar_t* subkey, const wchar_t* value_name, DWORD val) {
+    HKEY hkey = nullptr;
+    if (RegCreateKeyExW(root, subkey, 0, nullptr, 0, KEY_WRITE, nullptr, &hkey, nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+    LONG r = RegSetValueExW(hkey, value_name, 0, REG_DWORD,
+                            reinterpret_cast<const BYTE*>(&val), sizeof(val));
+    RegCloseKey(hkey);
+    return r == ERROR_SUCCESS;
+}
+
+void apply_consistent_locale_and_mui_registry(const std::string& target_bcp47,
+                                              const std::string& fallback_bcp47,
+                                              bool elevated) {
     const std::wstring single = build_reg_multi_sz(target_bcp47, "");
-    bool ok1 = write_reg_multi_sz(HKEY_CURRENT_USER, L"Control Panel\\International\\User Profile", L"Languages", multi);
-    bool ok2 = write_reg_multi_sz(HKEY_CURRENT_USER, L"Control Panel\\Desktop", L"PreferredUILanguages", single);
-    bool ok3 = write_reg_multi_sz(HKEY_CURRENT_USER, L"Control Panel\\Desktop", L"PreferredUILanguagesPending", single);
-    return ok1 || ok2 || ok3;
+    const std::wstring multi = build_reg_multi_sz(target_bcp47, fallback_bcp47);
+
+    // User profile UI language & desktop preferred UI lists
+    write_reg_multi_sz(HKEY_CURRENT_USER, L"Control Panel\\International\\User Profile", L"Languages", multi);
+    write_reg_multi_sz(HKEY_CURRENT_USER, L"Control Panel\\Desktop", L"PreferredUILanguages", single);
+    write_reg_multi_sz(HKEY_CURRENT_USER, L"Control Panel\\Desktop", L"PreferredUILanguagesPending", single);
+    write_reg_multi_sz(HKEY_CURRENT_USER, L"Control Panel\\Desktop\\MuiCached", L"MachinePreferredUILanguages", single);
+
+    // Consistent regional format (prevents e.g. Russian dd.MM.yyyy clock next to ENG taskbar)
+    uint32_t lcid = 0x0409;
+    if (auto item = find_language_by_tag(target_bcp47)) {
+        lcid = item->lcid;
+    }
+    wchar_t lcid8[16]{};
+    wchar_t lcid4[16]{};
+    swprintf_s(lcid8, L"%08X", lcid);
+    swprintf_s(lcid4, L"%04X", lcid & 0xFFFFu);
+
+    write_reg_sz(HKEY_CURRENT_USER, L"Control Panel\\International", L"LocaleName", utf8_to_wide(target_bcp47));
+    write_reg_sz(HKEY_CURRENT_USER, L"Control Panel\\International", L"Locale", lcid8);
+    if (_stricmp(target_bcp47.c_str(), "en-US") == 0) {
+        write_reg_sz(HKEY_CURRENT_USER, L"Control Panel\\International", L"sLanguage", L"ENU");
+        write_reg_sz(HKEY_CURRENT_USER, L"Control Panel\\International", L"sShortDate", L"M/d/yyyy");
+        write_reg_sz(HKEY_CURRENT_USER, L"Control Panel\\International", L"sLongDate", L"dddd, MMMM d, yyyy");
+        write_reg_sz(HKEY_CURRENT_USER, L"Control Panel\\International", L"sShortTime", L"h:mm tt");
+        write_reg_sz(HKEY_CURRENT_USER, L"Control Panel\\International", L"s1159", L"AM");
+        write_reg_sz(HKEY_CURRENT_USER, L"Control Panel\\International", L"s2359", L"PM");
+    }
+
+    if (elevated) {
+        // System-wide MUI & NLS keys (essential on WinPE / Live-USB / Single-Account systems!)
+        std::wstring mui_lang_key = L"SYSTEM\\CurrentControlSet\\Control\\MUI\\UILanguages\\" + utf8_to_wide(target_bcp47);
+        write_reg_dword(HKEY_LOCAL_MACHINE, mui_lang_key.c_str(), L"LCID", lcid);
+        write_reg_dword(HKEY_LOCAL_MACHINE, mui_lang_key.c_str(), L"Type", 0x91);
+        write_reg_sz(HKEY_LOCAL_MACHINE, mui_lang_key.c_str(), L"DefaultFallback", L"en-US");
+
+        write_reg_multi_sz(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\MUI\\Settings",
+                           L"PreferredUILanguages", single);
+        write_reg_sz(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Nls\\Language", L"Default", lcid4);
+        write_reg_sz(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Nls\\Language", L"InstallLanguage", lcid4);
+        write_reg_multi_sz(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Nls\\Language",
+                           L"InstallLanguageFallback", single);
+    }
+
+    // Purge stale MuiCache so Explorer reloads localized shell names (e.g. "Этот компьютер" -> "This PC", "Корзина" -> "Recycle Bin")
+    RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\Classes\\Local Settings\\MuiCache");
+    if (elevated) {
+        RegDeleteTreeW(HKEY_USERS, L".DEFAULT\\Software\\Classes\\Local Settings\\MuiCache");
+    }
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
 }
 
 std::wstring ps_quote(const std::string& s) {
@@ -118,22 +197,139 @@ bool run_hidden_wait(const std::wstring& cmdline, DWORD timeout_ms, DWORD& exit_
     return true;
 }
 
+// Direct MUI Deploy for WinPE / Live-USB / SYSTEM-account / stripped Windows builds where
+// AppXSvc / DISM CBS servicing is unavailable: extracts official Microsoft *.mui & *.pri files
+// straight from the downloaded LXP .appx ZIP archive into %SystemRoot% and registers MUI keys.
+bool deploy_lxp_mui_direct(const std::string& appx_path,
+                           const std::string& target_bcp47,
+                           const LogCallback& on_log,
+                           std::string& error_out) {
+    std::error_code ec;
+    std::filesystem::path tmp_dir = std::filesystem::temp_directory_path(ec) /
+                                    ("LangSwitch_DirectMUI_" + std::to_string(GetCurrentProcessId()));
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    if (on_log) {
+        on_log("MUI", "Direct MUI Deploy (WinPE / Live-OS fallback): unpacking " +
+                      std::filesystem::path(appx_path).filename().string() + "...");
+    }
+
+    // Strategy 1: inbox bsdtar (ships on Windows 10 1803+, Windows 11, and WinPE)
+    DWORD exit_code = 1;
+    std::string proc_out;
+    std::wstring tar_cmd = L"tar.exe -xf \"" + utf8_to_wide(appx_path) + L"\" -C \"" + tmp_dir.wstring() + L"\"";
+    bool unpacked = run_hidden_wait(tar_cmd, 120000, exit_code, proc_out) && (exit_code == 0);
+
+    // Strategy 2: PowerShell .NET ZipFile (handles .appx extension directly)
+    if (!unpacked) {
+        std::wstring ps_cmd =
+            L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \""
+            L"Add-Type -AssemblyName System.IO.Compression.FileSystem; "
+            L"[System.IO.Compression.ZipFile]::ExtractToDirectory('" +
+            ps_quote(appx_path) + L"','" + ps_quote(wide_to_utf8(tmp_dir.wstring())) + L"')\"";
+        unpacked = run_hidden_wait(ps_cmd, 120000, exit_code, proc_out) && (exit_code == 0);
+    }
+
+    if (!unpacked) {
+        std::filesystem::remove_all(tmp_dir, ec);
+        error_out = "Unable to unpack LXP archive via tar.exe or ZipFile (" + std::to_string(exit_code) + ")";
+        return false;
+    }
+
+    // If the .appx wrapped inner .cab archives, expand them as well
+    std::vector<std::filesystem::path> inner_cabs;
+    bool found_mui = false;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(tmp_dir, ec)) {
+        if (!entry.is_regular_file()) continue;
+        std::string ext = to_lower_ascii(entry.path().extension().string());
+        if (ext == ".mui") found_mui = true;
+        else if (ext == ".cab") inner_cabs.push_back(entry.path());
+    }
+    if (!found_mui && !inner_cabs.empty()) {
+        std::filesystem::path cab_out = tmp_dir / "cab_expanded";
+        std::filesystem::create_directories(cab_out, ec);
+        for (const auto& cab : inner_cabs) {
+            std::wstring exp_cmd = L"expand.exe -F:* \"" + cab.wstring() + L"\" \"" + cab_out.wstring() + L"\"";
+            run_hidden_wait(exp_cmd, 120000, exit_code, proc_out);
+        }
+    }
+
+    wchar_t win_dir_buf[MAX_PATH]{};
+    GetWindowsDirectoryW(win_dir_buf, MAX_PATH);
+    std::filesystem::path win_root(win_dir_buf);
+    std::wstring wbcp = utf8_to_wide(target_bcp47);
+
+    uint32_t copied_mui = 0;
+    uint32_t copied_pri = 0;
+
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(tmp_dir, ec)) {
+        if (!entry.is_regular_file()) continue;
+        std::string ext = to_lower_ascii(entry.path().extension().string());
+        if (ext != ".mui" && ext != ".pri") continue;
+
+        std::filesystem::path rel = std::filesystem::relative(entry.path(), tmp_dir, ec);
+        std::string rel_str = rel.generic_string();
+        std::string rel_low = to_lower_ascii(rel_str);
+        std::string fname_low = to_lower_ascii(entry.path().filename().string());
+
+        std::filesystem::path dest;
+        size_t wpos = rel_low.find("windows/");
+        if (wpos != std::string::npos) {
+            dest = win_root / std::filesystem::path(rel_str.substr(wpos + 8));
+        } else if (rel_low.rfind("system32/", 0) == 0 || rel_low.rfind("syswow64/", 0) == 0 ||
+                   rel_low.rfind("systemresources/", 0) == 0 || rel_low.rfind("systemapps/", 0) == 0 ||
+                   rel_low.rfind("branding/", 0) == 0) {
+            dest = win_root / rel;
+        } else if (ext == ".mui") {
+            if (fname_low == "explorer.exe.mui" || fname_low == "regedit.exe.mui" || fname_low == "hh.exe.mui") {
+                dest = win_root / wbcp / entry.path().filename();
+            } else {
+                dest = win_root / L"System32" / wbcp / entry.path().filename();
+            }
+        } else {
+            continue;
+        }
+
+        std::filesystem::create_directories(dest.parent_path(), ec);
+        if (CopyFileW(entry.path().c_str(), dest.c_str(), FALSE)) {
+            if (ext == ".mui") ++copied_mui;
+            else ++copied_pri;
+        }
+    }
+
+    std::filesystem::remove_all(tmp_dir, ec);
+
+    if (copied_mui == 0 && copied_pri == 0) {
+        error_out = "LXP archive unpacked but contained 0 deployable .mui/.pri files";
+        return false;
+    }
+
+    if (on_log) {
+        on_log("MUI", "Direct MUI Deploy succeeded: installed " + std::to_string(copied_mui) +
+                      " .mui and " + std::to_string(copied_pri) + " .pri satellite file(s) into " +
+                      wide_to_utf8(win_root.wstring()));
+    }
+    return true;
+}
+
 bool apply_win10_powershell_language_override(const SyncOptions& opts, const LogCallback& on_log) {
     std::wstring target = ps_quote(opts.target_bcp47);
     std::wstring fb = ps_quote(opts.fallback_bcp47);
 
     std::wstring script =
         L"$ErrorActionPreference='Continue'; "
-        L"Set-WinUILanguageOverride -Language '" + target + L"'; "
+        L"if (Get-Command Set-WinUILanguageOverride -ErrorAction SilentlyContinue) { Set-WinUILanguageOverride -Language '" + target + L"' }; "
+        L"if (Get-Command New-WinUserLanguageList -ErrorAction SilentlyContinue) { "
         L"$cur = Get-WinUserLanguageList; "
         L"$newList = New-WinUserLanguageList -Language '" + target + L"'; "
         L"foreach ($l in $cur) { if ($l.LanguageTag -ine '" + target + L"') { $newList.Add($l) } }; ";
     if (!opts.fallback_bcp47.empty() && _stricmp(opts.fallback_bcp47.c_str(), opts.target_bcp47.c_str()) != 0) {
         script += L"if (-not ($newList | Where-Object { $_.LanguageTag -ieq '" + fb + L"' })) { $newList.Add('" + fb + L"') }; ";
     }
-    script += L"Set-WinUserLanguageList -LanguageList $newList -Force; ";
+    script += L"Set-WinUserLanguageList -LanguageList $newList -Force }; ";
     if (opts.set_system_locale) {
-        script += L"Set-WinSystemLocale -SystemLocale '" + target + L"'; ";
+        script += L"if (Get-Command Set-WinSystemLocale -ErrorAction SilentlyContinue) { Set-WinSystemLocale -SystemLocale '" + target + L"' }; ";
     }
     if (opts.copy_to_welcome_screen || opts.copy_to_new_users) {
         script += L"if (Get-Command Set-SystemPreferredUILanguage -ErrorAction SilentlyContinue) { "
@@ -150,7 +346,7 @@ bool apply_win10_powershell_language_override(const SyncOptions& opts, const Log
     bool ran = run_hidden_wait(cmd, 60000, exit_code, out);
     if (on_log) {
         on_log("INTL", ran ? ("Applied Win10/11 Set-WinUILanguageOverride & LanguageList (exit " + std::to_string(exit_code) + ").")
-                           : "PowerShell international cmdlets unavailable; relying on intl.cpl + registry.");
+                           : "PowerShell international cmdlets unavailable; applied direct MUI/Locale registry keys.");
     }
     return ran && exit_code == 0;
 }
@@ -161,11 +357,10 @@ std::string pick_best_cached_lxp(const std::filesystem::path& lxp_dir, uint32_t 
     std::vector<Fe3DownloadFile> cands;
     for (const auto& entry : std::filesystem::directory_iterator(lxp_dir, ec)) {
         if (!entry.is_regular_file()) continue;
-        std::string ext = entry.path().extension().string();
-        std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        std::string ext = to_lower_ascii(entry.path().extension().string());
         if (ext == ".appx" || ext == ".msix" || ext == ".appxbundle" || ext == ".msixbundle") {
             Fe3DownloadFile f;
-            f.url = entry.path().string(); // stash full path in url field
+            f.url = entry.path().string();
             f.file_name = entry.path().filename().string();
             cands.push_back(std::move(f));
         }
@@ -218,7 +413,6 @@ bool apply_atomic_intl_sync(const SyncOptions& opts,
     }
     const std::string xml = build_intl_unattend_xml(opts, kb_id);
 
-    // Store XML in persistent Snapshots folder (never delete immediately while intl.cpl reads it!)
     std::filesystem::path snap_dir = std::filesystem::path(get_cache_root_dir()).parent_path() / "Snapshots";
     std::error_code ec;
     std::filesystem::create_directories(snap_dir, ec);
@@ -234,23 +428,21 @@ bool apply_atomic_intl_sync(const SyncOptions& opts,
 
     if (on_log) on_log("INTL", "Applying atomic globalization sync via rundll32 intl.cpl,,/f:\"" + xml_path.string() + "\"");
 
-    // Invoke rundll32 directly instead of control.exe so WaitForSingleObject waits until intl.cpl actually finishes
     std::wstring cmd = L"rundll32.exe shell32.dll,Control_RunDLL intl.cpl,,/f:\"" + xml_path.wstring() + L"\"";
     DWORD exit_code = 0;
     std::string proc_out;
-    if (!run_hidden_wait(cmd, 60000, exit_code, proc_out)) {
-        error_out = "Failed to launch rundll32.exe intl.cpl (" + std::to_string(GetLastError()) + ")";
-        return false;
-    }
+    bool rundll_ran = run_hidden_wait(cmd, 60000, exit_code, proc_out);
+
+    // Always write consistent MUI, PreferredUILanguages, regional date/time & purge stale MuiCache
+    apply_consistent_locale_and_mui_registry(opts.target_bcp47, opts.fallback_bcp47, os.is_elevated);
 
     bool ps_ok = false;
     if (os.family == OsFamily::Win10Pre1803 || os.family == OsFamily::Win10Modern || os.family == OsFamily::Win11) {
-        update_win10_user_profile_language_list(opts.target_bcp47, opts.fallback_bcp47);
         ps_ok = apply_win10_powershell_language_override(opts, on_log);
     }
 
-    if (exit_code != 0 && !ps_ok) {
-        error_out = "intl.cpl returned exit code " + std::to_string(exit_code);
+    if (!rundll_ran && !ps_ok && !os.is_elevated) {
+        error_out = "Failed to apply intl.cpl or PowerShell globalization settings";
         return false;
     }
     return true;
@@ -301,7 +493,7 @@ bool execute_full_language_switch(const SyncOptions& opts,
         std::error_code ec;
         if (!std::filesystem::exists(cbs_dir, ec)) return false;
         for (const auto& e : std::filesystem::directory_iterator(cbs_dir, ec)) {
-            if (e.is_regular_file() && e.path().extension() == ".cab") return true;
+            if (e.is_regular_file() && to_lower_ascii(e.path().extension().string()) == ".cab") return true;
         }
         return false;
     };
@@ -325,20 +517,27 @@ bool execute_full_language_switch(const SyncOptions& opts,
         }
     }
 
-    // Step 2: Open DISM session & install cached CBS LP / LXP / FODs
+    // Step 2: Open DISM session (non-fatal on stripped WinPE builds where DismApi.dll is absent)
     DismEngine dism;
-    if (!dism.initialize(error_out) || !dism.open_online_session(error_out)) {
-        return false;
+    std::string dism_init_err;
+    bool dism_ready = dism.initialize(dism_init_err) && dism.open_online_session(dism_init_err);
+    if (!dism_ready && on_log) {
+        on_log("DISM", "DismApi unavailable (" + dism_init_err + ") — will use Direct MUI Deploy fallback if needed.");
     }
 
-    const std::string old_lp_pkg = dism.find_language_pack_package(os.active_ui_lang, error_out);
+    std::string old_lp_pkg;
+    if (dism_ready) {
+        std::string tmp_err;
+        old_lp_pkg = dism.find_language_pack_package(os.active_ui_lang, tmp_err);
+    }
+
     bool pack_installed_ok = already_installed;
     std::string last_install_err;
 
     // Install any cached CBS .cab for target language
-    if (std::filesystem::exists(cbs_dir)) {
+    if (dism_ready && std::filesystem::exists(cbs_dir)) {
         for (const auto& entry : std::filesystem::directory_iterator(cbs_dir)) {
-            if (entry.path().extension() == ".cab") {
+            if (to_lower_ascii(entry.path().extension().string()) == ".cab") {
                 emit(25, "DISM", "Installing CBS language pack: " + entry.path().filename().string());
                 std::string cerr;
                 if (dism.add_package(entry.path().string(), &cancel_flag, on_progress, cerr)) {
@@ -352,10 +551,9 @@ bool execute_full_language_switch(const SyncOptions& opts,
     }
 
     // Install ONLY the single best matching LXP .appx/.msix on Win10 1803+ / Win11
-    // Registers BOTH for active user (Add-AppxPackage) AND for all users (Add-ProvisionedAppxPackage)
     if (opts.install_lxp && (os.family == OsFamily::Win10Modern || os.family == OsFamily::Win11)) {
         if (!best_lxp.empty()) {
-            emit(42, "LXP", "Installing LXP package: " + std::filesystem::path(best_lxp).filename().string());
+            emit(40, "LXP", "Installing LXP package: " + std::filesystem::path(best_lxp).filename().string());
             std::string user_err, prov_err;
             bool user_ok = dism.register_user_lxp(best_lxp, on_log, user_err);
             if (!user_ok && on_log) on_log("LXP", "User registration note: " + user_err);
@@ -368,11 +566,23 @@ bool execute_full_language_switch(const SyncOptions& opts,
             } else {
                 last_install_err = user_err + " | " + prov_err;
             }
+
+            // WinPE / Live-USB / SYSTEM-account / Stripped OS automatic fallback:
+            // Unpack the real Microsoft *.mui files directly from the LXP .appx into %SystemRoot%!
+            if (!pack_installed_ok) {
+                emit(50, "MUI", "Standard AppX/DISM unavailable — deploying official .mui files directly into Windows...");
+                std::string direct_err;
+                if (deploy_lxp_mui_direct(best_lxp, opts.target_bcp47, on_log, direct_err)) {
+                    pack_installed_ok = true;
+                } else {
+                    last_install_err += " | DirectMUI: " + direct_err;
+                }
+            }
         }
 
         // Windows 11 22H2+ native Install-Language fallback if offline LXP did not succeed
         if (!pack_installed_ok && os.build >= 22621) {
-            emit(52, "WIN11", "Falling back to Windows 11 Install-Language -Language " + opts.target_bcp47 + "...");
+            emit(56, "WIN11", "Falling back to Windows 11 Install-Language -Language " + opts.target_bcp47 + "...");
             std::string ps_err;
             if (dism.install_windows_language_ps(opts.target_bcp47, opts.copy_to_welcome_screen, on_log, ps_err)) {
                 pack_installed_ok = true;
@@ -384,14 +594,14 @@ bool execute_full_language_switch(const SyncOptions& opts,
     }
 
     if (!pack_installed_ok) {
-        dism.close_session();
+        if (dism_ready) dism.close_session();
         error_out = "No language pack could be installed for " + opts.target_bcp47 +
                     (last_install_err.empty() ? " (download failed or no package cached)" : (": " + last_install_err));
         return false;
     }
 
-    // Add Basic typing FOD on Win10/11
-    if (opts.install_basic_fods && (os.family == OsFamily::Win10Modern || os.family == OsFamily::Win11)) {
+    // Add Basic typing FOD on Win10/11 when DISM is available
+    if (dism_ready && opts.install_basic_fods && (os.family == OsFamily::Win10Modern || os.family == OsFamily::Win11)) {
         const std::string basic_cap = "Language.Basic~~~" + opts.target_bcp47 + "~0.0.1.0";
         emit(64, "FOD", "Installing capability " + basic_cap + "...");
         std::string fod_err;
@@ -400,16 +610,16 @@ bool execute_full_language_switch(const SyncOptions& opts,
         }
     }
 
-    // Step 3: Atomic intl.cpl + Win10/11 Set-WinUILanguageOverride sync
-    emit(76, "INTL", "Syncing Display Language, Welcome Screen, New Users & System Locale...");
+    // Step 3: Atomic intl.cpl + consistent MUI/Locale registry + MuiCache purge + Win10/11 override
+    emit(76, "INTL", "Syncing Display Language, Regional Format, Welcome Screen & clearing stale MuiCache...");
     if (!apply_atomic_intl_sync(opts, os, on_log, error_out)) {
-        dism.close_session();
+        if (dism_ready) dism.close_session();
         return false;
     }
 
     // Step 4: Power-Safe Single Language Clean Swap — ONLY remove old LP after new LP + sync succeeded
     const bool must_remove_old = os.single_language_lock || opts.remove_old_language;
-    if (must_remove_old && !old_lp_pkg.empty() &&
+    if (dism_ready && must_remove_old && !old_lp_pkg.empty() &&
         _stricmp(os.active_ui_lang.c_str(), opts.target_bcp47.c_str()) != 0) {
         emit(86, "SWAP", "Single Language Clean Swap: removing previous pack " + old_lp_pkg);
         if (!dism.remove_package_by_name(old_lp_pkg, &cancel_flag, on_progress, error_out)) {
@@ -418,7 +628,7 @@ bool execute_full_language_switch(const SyncOptions& opts,
         }
     }
 
-    dism.close_session();
+    if (dism_ready) dism.close_session();
 
     // Step 5: Optional Office C2R sync
     if (opts.sync_office_ui && office.c2r.installed) {
@@ -442,7 +652,7 @@ bool execute_full_language_switch(const SyncOptions& opts,
                       "). Run Windows Update once after reboot to localize recent security-update strings.");
     }
 
-    emit(100, "DONE", "Language switch to " + opts.target_bcp47 + " complete! Sign out or reboot Windows to activate.");
+    emit(100, "DONE", "Language switch to " + opts.target_bcp47 + " complete! Refresh Explorer or reboot to activate.");
     return true;
 }
 

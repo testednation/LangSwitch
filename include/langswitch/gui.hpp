@@ -29,8 +29,8 @@ void destroy_theme_palette(ThemePalette& palette);
 UINT get_window_dpi_compat(HWND hwnd);
 int scale_dpi(int px, UINT dpi);
 
-// Launches the LangSwitch native Win32 GUI message loop.
-int run_main_window(HINSTANCE hInstance, int nCmdShow);
+// Launches the LangSwitch native Win32 GUI message loop (optionally starting minimized in the taskbar tray).
+int run_main_window(HINSTANCE hInstance, int nCmdShow, bool start_in_tray = false);
 
 // Non-destructive GUI smoke test: creates hidden window, verifies icon, 44-lang list,
 // search filter, all 5 tabs, live i18n switching, DPI layout, and clean teardown.

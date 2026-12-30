@@ -9,6 +9,7 @@
 #include "langswitch/os_detect.hpp"
 #include "langswitch/string_overlay.hpp"
 #include "langswitch/sys_replace.hpp"
+#include "langswitch/tray_flyout.hpp"
 
 #include <commctrl.h>
 #include <commdlg.h>
@@ -44,6 +45,7 @@ enum ControlId : int {
     IDC_BTN_ELEVATE      = 1001,
     IDC_TAB_MAIN         = 1002,
     IDC_CMB_UI_LANG      = 1009,
+    IDC_BTN_TRAY_FLYOUT  = 1016,
     IDC_EDIT_SEARCH      = 1003,
     IDC_LIST_WIN         = 1004,
     IDC_BTN_WIN_DL       = 1005,
@@ -139,10 +141,15 @@ struct AppState {
     OfficeAudit office;
     SystemIntegrationStatus sys_status;
     int active_tab = 0;
+    bool enable_tray = false;
+    bool minimize_to_tray_on_close = false;
+    bool force_quit = false;
+    TrayFlyoutController tray;
 
     // Header labels
     HWND lbl_os = nullptr;
     HWND lbl_office = nullptr;
+    HWND btn_tray_flyout = nullptr;
     HWND cmb_ui_lang = nullptr;
     HWND btn_elevate = nullptr;
     HWND tab_ctrl = nullptr;
@@ -634,12 +641,16 @@ void layout_controls(AppState& st, int w, int h) {
     const int pad = scale_dpi(12, st.dpi);
     const int hdr_h = scale_dpi(22, st.dpi);
     const int btn_h = scale_dpi(28, st.dpi);
-    const int elev_w = scale_dpi(122, st.dpi);
-    const int cmb_w = scale_dpi(86, st.dpi);
+    const int elev_w = scale_dpi(114, st.dpi);
+    const int fly_w = scale_dpi(96, st.dpi);
+    const int cmb_w = scale_dpi(78, st.dpi);
+    const int gap = scale_dpi(6, st.dpi);
+    const int right_cluster = elev_w + fly_w + cmb_w + gap * 2;
 
-    MoveWindow(st.lbl_os, pad, pad, w - pad * 4 - elev_w - cmb_w, hdr_h, TRUE);
-    MoveWindow(st.lbl_office, pad, pad + hdr_h + scale_dpi(2, st.dpi), w - pad * 4 - elev_w - cmb_w, hdr_h, TRUE);
-    MoveWindow(st.cmb_ui_lang, w - pad * 2 - elev_w - cmb_w, pad + scale_dpi(8, st.dpi), cmb_w, scale_dpi(160, st.dpi), TRUE);
+    MoveWindow(st.lbl_os, pad, pad, std::max(120, w - pad * 3 - right_cluster), hdr_h, TRUE);
+    MoveWindow(st.lbl_office, pad, pad + hdr_h + scale_dpi(2, st.dpi), std::max(120, w - pad * 3 - right_cluster), hdr_h, TRUE);
+    MoveWindow(st.cmb_ui_lang, w - pad - right_cluster, pad + scale_dpi(8, st.dpi), cmb_w, scale_dpi(160, st.dpi), TRUE);
+    MoveWindow(st.btn_tray_flyout, w - pad - elev_w - gap - fly_w, pad + scale_dpi(6, st.dpi), fly_w, btn_h, TRUE);
     MoveWindow(st.btn_elevate, w - pad - elev_w, pad + scale_dpi(6, st.dpi), elev_w, btn_h, TRUE);
 
     const int tab_y = pad * 2 + hdr_h * 2 + scale_dpi(4, st.dpi);
@@ -1000,6 +1011,9 @@ LRESULT handle_listview_customdraw(AppState& st, LPNMLVCUSTOMDRAW cd) {
 
 LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     auto* st = reinterpret_cast<AppState*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (st && st->enable_tray && st->tray.handle_owner_message(msg, wp, lp)) {
+        return 0;
+    }
 
     switch (msg) {
         case WM_CREATE: {
@@ -1023,6 +1037,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 SendMessageW(st->cmb_ui_lang, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(utf8_to_wide(ui_l).c_str()));
             }
             SendMessageW(st->cmb_ui_lang, CB_SETCURSEL, 0, 0);
+
+            st->btn_tray_flyout = CreateWindowExW(0, L"BUTTON", L"Tray Flyout",
+                WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
+                reinterpret_cast<HMENU>(static_cast<INT_PTR>(IDC_BTN_TRAY_FLYOUT)), st->hinst, nullptr);
 
             st->btn_elevate = CreateWindowExW(0, L"BUTTON", L"Elevate (UAC)",
                 WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0, hwnd,
@@ -1253,6 +1271,27 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             rebuild_office_listview(*st);
             show_active_tab(*st);
 
+            if (st->enable_tray) {
+                st->tray.on_open_manager = [hwnd]() {
+                    ShowWindow(hwnd, SW_RESTORE);
+                    ShowWindow(hwnd, SW_SHOW);
+                    SetForegroundWindow(hwnd);
+                };
+                st->tray.on_request_refresh = [hwnd]() {
+                    PostMessageW(hwnd, WM_LS_REFRESH, 0, 0);
+                };
+                st->tray.on_request_quit = [st, hwnd]() {
+                    st->force_quit = true;
+                    DestroyWindow(hwnd);
+                };
+                st->tray.on_log = [hwnd](const std::string& t, const std::string& m) {
+                    post_log(hwnd, t, m);
+                };
+                if (st->tray.install(hwnd, st->hinst, st->os.active_ui_lang, st->os.pending_ui_lang)) {
+                    post_log(hwnd, "TRAY", "Taskbar tray icon active — click tray icon anytime for on-the-fly language flyout.");
+                }
+            }
+
             post_log(hwnd, "AUDIT", st->os.product_name + " Build " + std::to_string(st->os.build) + "." + std::to_string(st->os.ubr));
             post_log(hwnd, "AUDIT", st->os.single_language_lock ? "Kernel-MUI-Number-Allowed = 1 (Clean Swap Mode active)" : "Multi-language UI unlocked");
             if (st->office.c2r.installed) {
@@ -1328,6 +1367,11 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         i18n::set_ui_language(langs[idx], exe_dir);
                         apply_ui_translations(*st);
                         post_log(hwnd, "UI", "Switched LangSwitch UI language to " + langs[idx]);
+                    }
+                } else if (id == IDC_BTN_TRAY_FLYOUT) {
+                    if (st->enable_tray) {
+                        st->minimize_to_tray_on_close = true;
+                        st->tray.toggle_flyout(true);
                     }
                 } else if (id == IDC_BTN_ELEVATE) {
                     if (relaunch_elevated()) PostQuitMessage(0);
@@ -1740,9 +1784,14 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                             utf8_to_wide(ev->message + "\n\nCheck the 'Health & Live Logs' tab for details, or use Tab 4 Tier-3 Fallback (.ini Shim / Static .mui).").c_str(),
                             L"LangSwitch — Apply Failed", MB_ICONERROR);
                     } else {
-                        MessageBoxW(hwnd,
-                            utf8_to_wide(ev->message + "\n\nWindows requires signing out or rebooting to activate the new display language.").c_str(),
-                            L"LangSwitch — Language Switched", MB_ICONINFORMATION);
+                        int ans = MessageBoxW(hwnd,
+                            utf8_to_wide(ev->message + "\n\nRestart Windows Explorer now to apply desktop, taskbar, and date/time language changes immediately on the fly?\n\n(Click YES to refresh Explorer now, or NO to sign out / reboot later.)").c_str(),
+                            L"LangSwitch — Language Switched", MB_YESNO | MB_ICONINFORMATION);
+                        if (ans == IDYES) {
+                            broadcast_language_setting_change();
+                            std::string ex_err;
+                            restart_windows_explorer(ex_err);
+                        }
                     }
                 }
             }
@@ -1755,11 +1804,23 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 populate_audit_and_rows(*st);
                 rebuild_win_listview(*st);
                 rebuild_office_listview(*st);
+                if (st->enable_tray) {
+                    st->tray.update_tooltip(st->os.active_ui_lang, st->os.pending_ui_lang);
+                }
             }
+            return 0;
+
+        case WM_CLOSE:
+            if (st && st->enable_tray && st->minimize_to_tray_on_close && !st->force_quit) {
+                ShowWindow(hwnd, SW_HIDE);
+                return 0;
+            }
+            DestroyWindow(hwnd);
             return 0;
 
         case WM_DESTROY:
             if (st) {
+                st->tray.remove();
                 {
                     std::lock_guard<std::mutex> lk(st->worker_mu);
                     if (st->active_dl_ctrl) st->active_dl_ctrl->cancelled.store(true);
@@ -1781,7 +1842,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 } // namespace
 
-int run_main_window(HINSTANCE hInstance, int nCmdShow) {
+int run_main_window(HINSTANCE hInstance, int nCmdShow, bool start_in_tray) {
     HRESULT co_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_TAB_CLASSES | ICC_PROGRESS_CLASS | ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);
@@ -1806,21 +1867,27 @@ int run_main_window(HINSTANCE hInstance, int nCmdShow) {
 
     AppState state;
     state.hinst = hInstance;
+    state.enable_tray = true;
+    state.minimize_to_tray_on_close = start_in_tray;
 
     HWND hwnd = CreateWindowExW(
         0,
         wc.lpszClassName,
         L"LangSwitch — Windows 8-11 & Office Language Manager",
         WS_OVERLAPPEDWINDOW,
-        CW_USEDEFAULT, CW_USEDEFAULT, 920, 620,
+        CW_USEDEFAULT, CW_USEDEFAULT, 940, 630,
         nullptr, nullptr, hInstance, &state);
     if (!hwnd) {
         if (SUCCEEDED(co_hr)) CoUninitialize();
         return 1;
     }
 
-    ShowWindow(hwnd, nCmdShow);
-    UpdateWindow(hwnd);
+    if (start_in_tray) {
+        ShowWindow(hwnd, SW_HIDE);
+    } else {
+        ShowWindow(hwnd, nCmdShow);
+        UpdateWindow(hwnd);
+    }
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -2050,7 +2117,7 @@ bool run_gui_screenshots(HINSTANCE hInstance, const std::string& out_dir, std::s
     AppState state;
     state.hinst = hInstance;
     HWND hwnd = CreateWindowExW(
-        0, cls_name, L"LangSwitch v0.4.1 — Windows 8-11 & Office Language Manager",
+        0, cls_name, L"LangSwitch v0.5.0 — Windows 8-11 & Office Language Manager",
         WS_OVERLAPPEDWINDOW, 40, 40, 960, 650,
         nullptr, nullptr, hInstance, &state);
     if (!hwnd) {
@@ -2111,10 +2178,19 @@ bool run_gui_screenshots(HINSTANCE hInstance, const std::string& out_dir, std::s
     DestroyWindow(hwnd);
     pump_pending();
     UnregisterClassW(cls_name, hInstance);
+
+    std::filesystem::path fly_file = dir / "flyout_taskbar.bmp";
+    if (capture_tray_flyout_screenshot(hInstance, fly_file.string())) {
+        ++saved;
+        rep << "Captured " << fly_file.string() << "\n";
+    } else {
+        rep << "FAILED " << fly_file.string() << "\n";
+    }
+
     if (SUCCEEDED(co_hr)) CoUninitialize();
 
-    report_out = rep.str() + "Captured " + std::to_string(saved) + "/5 screenshots.";
-    return saved == 5;
+    report_out = rep.str() + "Captured " + std::to_string(saved) + "/6 screenshots.";
+    return saved == 6;
 }
 
 } // namespace ls::gui

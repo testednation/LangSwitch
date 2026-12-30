@@ -7,8 +7,8 @@
 1 24 "app.manifest"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,4,1,0
- PRODUCTVERSION 0,4,1,0
+ FILEVERSION 0,5,0,0
+ PRODUCTVERSION 0,5,0,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -21,11 +21,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "LangSwitch Project"
             VALUE "FileDescription", "LangSwitch — Windows 8-11 & Office Language Manager"
-            VALUE "FileVersion", "0.4.1.0"
+            VALUE "FileVersion", "0.5.0.0"
             VALUE "InternalName", "LangSwitch"
             VALUE "OriginalFilename", "LangSwitch.exe"
             VALUE "ProductName", "LangSwitch"
-            VALUE "ProductVersion", "0.4.1.0"
+            VALUE "ProductVersion", "0.5.0.0"
         END
     END
     BLOCK "VarFileInfo"

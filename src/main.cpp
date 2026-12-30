@@ -1,6 +1,7 @@
 #include "langswitch/advanced_features.hpp"
 #include "langswitch/catalog.hpp"
 #include "langswitch/gui.hpp"
+#include "langswitch/tray_flyout.hpp"
 #include "langswitch/intl_sync.hpp"
 #include "langswitch/net_fe3.hpp"
 #include "langswitch/office_c2r.hpp"
@@ -93,7 +94,7 @@ int run_smoke_suite(HINSTANCE hInstance, bool include_network) {
         if (!ok) ++failures;
     };
 
-    std::cout << "=== LangSwitch v0.4.1 Windows Smoke Test ===\n";
+    std::cout << "=== LangSwitch v0.5.0 Windows Smoke Test ===\n";
 
     // 1. OS, Office & System File Integration audit
     auto os = ls::detect_os_info();
@@ -128,11 +129,11 @@ int run_smoke_suite(HINSTANCE hInstance, bool include_network) {
         std::filesystem::create_directories(payload.parent_path(), ec);
         {
             std::ofstream ofs(payload, std::ios::binary | std::ios::trunc);
-            ofs << "LangSwitch-v0.4.1-smoke";
+            ofs << "LangSwitch-v0.5.0-smoke";
         }
         std::string sha, sha_err;
         bool sha_ok = ls::compute_file_sha256_hex(payload.string(), sha, sha_err);
-        // Expected SHA-256("LangSwitch-v0.4.1-smoke") verified by BCrypt CNG
+        // Expected SHA-256("LangSwitch-v0.5.0-smoke") verified by BCrypt CNG
         check("BCrypt SHA-256", sha_ok && sha.size() == 64, sha_ok ? sha : sha_err);
 
         if (sha_ok) {
@@ -148,7 +149,7 @@ int run_smoke_suite(HINSTANCE hInstance, bool include_network) {
             // Corrupt 1 byte and verify tamper rejection
             {
                 std::ofstream ofs(payload, std::ios::binary | std::ios::trunc);
-                ofs << "LangSwitch-v0.4.1-TAMPER";
+                ofs << "LangSwitch-v0.5.0-TAMPER";
             }
             std::string tamper_err;
             bool tamper_rejected = !ls::import_langkit_bundle(kit_dir.string(), nullptr, tamper_err) &&
@@ -283,7 +284,14 @@ int run_smoke_suite(HINSTANCE hInstance, bool include_network) {
                                       : (serr.empty() ? "Shim did not write capture .ini" : serr));
     }
 
-    // 9. Optional live Microsoft FE3 SOAP 1.2 + DisplayCatalog network probe
+    // 9. Taskbar Tray Icon & Borderless Flyout smoke test
+    {
+        std::string fly_rep;
+        bool fly_ok = ls::gui::run_tray_flyout_smoke_test(hInstance, fly_rep);
+        check("Taskbar Tray Flyout", fly_ok, fly_rep);
+    }
+
+    // 10. Optional live Microsoft FE3 SOAP 1.2 + DisplayCatalog network probe
     if (include_network) {
         auto fr = ls::find_language_by_tag("fr-CA");
         std::vector<ls::Fe3DownloadFile> files;
@@ -316,6 +324,23 @@ int run_cli(HINSTANCE hInstance, int argc, LPWSTR* argv) {
         std::cout << "\r[" << ev.stage << "] " << ev.percent << "% - " << ev.message << "        " << std::flush;
     };
 
+    if (cmd == "--tray") {
+        return ls::gui::run_main_window(hInstance, SW_HIDE, true);
+    }
+    if (cmd == "--quick-switch" && args.size() >= 2) {
+        bool restart_expl = true;
+        for (size_t i = 2; i < args.size(); ++i) {
+            if (args[i] == "--no-explorer-restart") restart_expl = false;
+        }
+        std::string status, err;
+        if (!ls::gui::quick_switch_language_on_the_fly(args[1], restart_expl, on_prog, on_log, status, err)) {
+            std::cerr << "\nQuick switch failed: " << err << "\n";
+            return 1;
+        }
+        std::cout << "\n" << status << "\n";
+        return 0;
+    }
+
     if (cmd == "--lpksetup-compat") {
         std::vector<std::string> forwarded(args.begin() + 1, args.end());
         if (forwarded.empty()) return ls::gui::run_main_window(hInstance, SW_SHOWNORMAL);
@@ -344,7 +369,7 @@ int run_cli(HINSTANCE hInstance, int argc, LPWSTR* argv) {
         auto os = ls::detect_os_info();
         auto off = ls::detect_office_audit();
         auto sys = ls::inspect_system_integration();
-        std::cout << "=== LangSwitch v0.4.1 System Audit ===\n"
+        std::cout << "=== LangSwitch v0.5.0 System Audit ===\n"
                   << "Build: "
 #if defined(_M_ARM64) || defined(__aarch64__)
                   << "ARM64\n"
@@ -485,8 +510,10 @@ int run_cli(HINSTANCE hInstance, int argc, LPWSTR* argv) {
         return 0;
     }
 
-    std::cout << "LangSwitch v0.4.1 CLI Usage:\n"
-              << "  LangSwitch.exe                                    Launch native Win32 GUI\n"
+    std::cout << "LangSwitch v0.5.0 CLI Usage:\n"
+              << "  LangSwitch.exe                                    Launch native Win32 GUI + System Tray Flyout\n"
+              << "  LangSwitch.exe --tray                             Start minimized in Taskbar Tray (on-the-fly flyout)\n"
+              << "  LangSwitch.exe --quick-switch <bcp47>             Switch language on the fly + refresh Explorer\n"
               << "  LangSwitch.exe --audit                            Audit OS, Single Language lock, Office & lpksetup\n"
               << "  LangSwitch.exe --smoke-test                       Run Win32 GUI, crypto, .mui & shim smoke suite\n"
               << "  LangSwitch.exe --smoke-test-net                   Same as --smoke-test + live Microsoft FE3 CDN probe\n"
