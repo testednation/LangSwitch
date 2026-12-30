@@ -9,6 +9,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
@@ -30,26 +31,148 @@ std::string timestamp_slug() {
     return buf;
 }
 
-bool update_win10_user_profile_language_list(const std::string& target_bcp47, const std::string& fallback_bcp47) {
-    // Windows 10/11 Settings & UWP apps read HKCU\Control Panel\International\User Profile\Languages (REG_MULTI_SZ)
-    HKEY hkey = nullptr;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Control Panel\\International\\User Profile",
-                        0, nullptr, 0, KEY_WRITE, nullptr, &hkey, nullptr) != ERROR_SUCCESS) {
-        return false;
-    }
-    std::wstring multi = utf8_to_wide(target_bcp47);
+std::wstring build_reg_multi_sz(const std::string& first, const std::string& second) {
+    std::wstring multi = utf8_to_wide(first);
     multi.push_back(L'\0');
-    if (!fallback_bcp47.empty() && _stricmp(fallback_bcp47.c_str(), target_bcp47.c_str()) != 0) {
-        multi += utf8_to_wide(fallback_bcp47);
+    if (!second.empty() && _stricmp(second.c_str(), first.c_str()) != 0) {
+        multi += utf8_to_wide(second);
         multi.push_back(L'\0');
     }
     multi.push_back(L'\0');
+    return multi;
+}
 
-    LONG r = RegSetValueExW(hkey, L"Languages", 0, REG_MULTI_SZ,
+bool write_reg_multi_sz(HKEY root, const wchar_t* subkey, const wchar_t* value_name, const std::wstring& multi) {
+    HKEY hkey = nullptr;
+    if (RegCreateKeyExW(root, subkey, 0, nullptr, 0, KEY_WRITE, nullptr, &hkey, nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+    LONG r = RegSetValueExW(hkey, value_name, 0, REG_MULTI_SZ,
                             reinterpret_cast<const BYTE*>(multi.data()),
                             static_cast<DWORD>(multi.size() * sizeof(wchar_t)));
     RegCloseKey(hkey);
     return r == ERROR_SUCCESS;
+}
+
+bool update_win10_user_profile_language_list(const std::string& target_bcp47, const std::string& fallback_bcp47) {
+    const std::wstring multi = build_reg_multi_sz(target_bcp47, fallback_bcp47);
+    const std::wstring single = build_reg_multi_sz(target_bcp47, "");
+    bool ok1 = write_reg_multi_sz(HKEY_CURRENT_USER, L"Control Panel\\International\\User Profile", L"Languages", multi);
+    bool ok2 = write_reg_multi_sz(HKEY_CURRENT_USER, L"Control Panel\\Desktop", L"PreferredUILanguages", single);
+    bool ok3 = write_reg_multi_sz(HKEY_CURRENT_USER, L"Control Panel\\Desktop", L"PreferredUILanguagesPending", single);
+    return ok1 || ok2 || ok3;
+}
+
+std::wstring ps_quote(const std::string& s) {
+    std::string esc;
+    esc.reserve(s.size() + 8);
+    for (char c : s) {
+        if (c == '\'') esc += "''";
+        else esc.push_back(c);
+    }
+    return utf8_to_wide(esc);
+}
+
+bool run_hidden_wait(const std::wstring& cmdline, DWORD timeout_ms, DWORD& exit_code_out, std::string& out_text) {
+    out_text.clear();
+    exit_code_out = 1;
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE h_read = nullptr, h_write = nullptr;
+    CreatePipe(&h_read, &h_write, &sa, 0);
+    if (h_read) SetHandleInformation(h_read, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    if (h_write) {
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdOutput = h_write;
+        si.hStdError = h_write;
+        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    }
+    PROCESS_INFORMATION pi{};
+    std::wstring mut = cmdline;
+    if (!CreateProcessW(nullptr, mut.data(), nullptr, nullptr, h_write ? TRUE : FALSE,
+                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        if (h_read) CloseHandle(h_read);
+        if (h_write) CloseHandle(h_write);
+        return false;
+    }
+    if (h_write) CloseHandle(h_write);
+
+    if (h_read) {
+        char buf[2048];
+        DWORD got = 0;
+        while (ReadFile(h_read, buf, sizeof(buf), &got, nullptr) && got > 0) {
+            if (out_text.size() < 16384) out_text.append(buf, got);
+        }
+        CloseHandle(h_read);
+    }
+
+    WaitForSingleObject(pi.hProcess, timeout_ms);
+    GetExitCodeProcess(pi.hProcess, &exit_code_out);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+bool apply_win10_powershell_language_override(const SyncOptions& opts, const LogCallback& on_log) {
+    std::wstring target = ps_quote(opts.target_bcp47);
+    std::wstring fb = ps_quote(opts.fallback_bcp47);
+
+    std::wstring script =
+        L"$ErrorActionPreference='Continue'; "
+        L"Set-WinUILanguageOverride -Language '" + target + L"'; "
+        L"$cur = Get-WinUserLanguageList; "
+        L"$newList = New-WinUserLanguageList -Language '" + target + L"'; "
+        L"foreach ($l in $cur) { if ($l.LanguageTag -ine '" + target + L"') { $newList.Add($l) } }; ";
+    if (!opts.fallback_bcp47.empty() && _stricmp(opts.fallback_bcp47.c_str(), opts.target_bcp47.c_str()) != 0) {
+        script += L"if (-not ($newList | Where-Object { $_.LanguageTag -ieq '" + fb + L"' })) { $newList.Add('" + fb + L"') }; ";
+    }
+    script += L"Set-WinUserLanguageList -LanguageList $newList -Force; ";
+    if (opts.set_system_locale) {
+        script += L"Set-WinSystemLocale -SystemLocale '" + target + L"'; ";
+    }
+    if (opts.copy_to_welcome_screen || opts.copy_to_new_users) {
+        script += L"if (Get-Command Set-SystemPreferredUILanguage -ErrorAction SilentlyContinue) { "
+                  L"Set-SystemPreferredUILanguage -Language '" + target + L"' }; "
+                  L"if (Get-Command Copy-UserInternationalSettingsToSystem -ErrorAction SilentlyContinue) { "
+                  L"Copy-UserInternationalSettingsToSystem -WelcomeScreen $" +
+                  std::wstring(opts.copy_to_welcome_screen ? L"true" : L"false") +
+                  L" -NewUser $" + std::wstring(opts.copy_to_new_users ? L"true" : L"false") + L" }; ";
+    }
+
+    std::wstring cmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"" + script + L"\"";
+    DWORD exit_code = 0;
+    std::string out;
+    bool ran = run_hidden_wait(cmd, 60000, exit_code, out);
+    if (on_log) {
+        on_log("INTL", ran ? ("Applied Win10/11 Set-WinUILanguageOverride & LanguageList (exit " + std::to_string(exit_code) + ").")
+                           : "PowerShell international cmdlets unavailable; relying on intl.cpl + registry.");
+    }
+    return ran && exit_code == 0;
+}
+
+std::string pick_best_cached_lxp(const std::filesystem::path& lxp_dir, uint32_t os_build) {
+    std::error_code ec;
+    if (!std::filesystem::exists(lxp_dir, ec)) return {};
+    std::vector<Fe3DownloadFile> cands;
+    for (const auto& entry : std::filesystem::directory_iterator(lxp_dir, ec)) {
+        if (!entry.is_regular_file()) continue;
+        std::string ext = entry.path().extension().string();
+        std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (ext == ".appx" || ext == ".msix" || ext == ".appxbundle" || ext == ".msixbundle") {
+            Fe3DownloadFile f;
+            f.url = entry.path().string(); // stash full path in url field
+            f.file_name = entry.path().filename().string();
+            cands.push_back(std::move(f));
+        }
+    }
+    if (cands.empty()) return {};
+    auto best = select_best_lxp_download(cands, os_build);
+    return best ? best->url : cands.front().url;
 }
 
 } // namespace
@@ -95,40 +218,38 @@ bool apply_atomic_intl_sync(const SyncOptions& opts,
     }
     const std::string xml = build_intl_unattend_xml(opts, kb_id);
 
-    std::filesystem::path xml_path = std::filesystem::temp_directory_path() / ("langswitch_intl_" + timestamp_slug() + ".xml");
+    // Store XML in persistent Snapshots folder (never delete immediately while intl.cpl reads it!)
+    std::filesystem::path snap_dir = std::filesystem::path(get_cache_root_dir()).parent_path() / "Snapshots";
+    std::error_code ec;
+    std::filesystem::create_directories(snap_dir, ec);
+    std::filesystem::path xml_path = snap_dir / "last_intl.xml";
     {
         std::ofstream ofs(xml_path, std::ios::binary | std::ios::trunc);
         if (!ofs) {
-            error_out = "Cannot write temporary intl.cpl XML: " + xml_path.string();
+            error_out = "Cannot write intl.cpl XML: " + xml_path.string();
             return false;
         }
         ofs.write(xml.data(), static_cast<std::streamsize>(xml.size()));
     }
 
-    if (on_log) on_log("INTL", "Applying atomic globalization sync via control.exe intl.cpl,,/f:\"" + xml_path.string() + "\"");
+    if (on_log) on_log("INTL", "Applying atomic globalization sync via rundll32 intl.cpl,,/f:\"" + xml_path.string() + "\"");
 
-    std::wstring cmd = L"control.exe intl.cpl,,/f:\"" + xml_path.wstring() + L"\"";
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    PROCESS_INFORMATION pi{};
-    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        error_out = "Failed to launch control.exe intl.cpl (" + std::to_string(GetLastError()) + ")";
+    // Invoke rundll32 directly instead of control.exe so WaitForSingleObject waits until intl.cpl actually finishes
+    std::wstring cmd = L"rundll32.exe shell32.dll,Control_RunDLL intl.cpl,,/f:\"" + xml_path.wstring() + L"\"";
+    DWORD exit_code = 0;
+    std::string proc_out;
+    if (!run_hidden_wait(cmd, 60000, exit_code, proc_out)) {
+        error_out = "Failed to launch rundll32.exe intl.cpl (" + std::to_string(GetLastError()) + ")";
         return false;
     }
-    WaitForSingleObject(pi.hProcess, 60000);
-    DWORD exit_code = 0;
-    GetExitCodeProcess(pi.hProcess, &exit_code);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
 
-    std::error_code ec;
-    std::filesystem::remove(xml_path, ec);
-
+    bool ps_ok = false;
     if (os.family == OsFamily::Win10Pre1803 || os.family == OsFamily::Win10Modern || os.family == OsFamily::Win11) {
         update_win10_user_profile_language_list(opts.target_bcp47, opts.fallback_bcp47);
+        ps_ok = apply_win10_powershell_language_override(opts, on_log);
     }
 
-    if (exit_code != 0) {
+    if (exit_code != 0 && !ps_ok) {
         error_out = "intl.cpl returned exit code " + std::to_string(exit_code);
         return false;
     }
@@ -162,6 +283,48 @@ bool execute_full_language_switch(const SyncOptions& opts,
     }
     if (on_log) on_log("SNAPSHOT", "Saved: " + snap_path);
 
+    // Check if target language is already installed on Windows
+    bool already_installed = (_stricmp(os.active_ui_lang.c_str(), opts.target_bcp47.c_str()) == 0);
+    if (!already_installed) {
+        for (const auto& inst : os.installed_ui_langs) {
+            if (_stricmp(inst.c_str(), opts.target_bcp47.c_str()) == 0) {
+                already_installed = true;
+                break;
+            }
+        }
+    }
+
+    const std::filesystem::path cbs_dir = std::filesystem::path(get_cache_root_dir()) / "CBS" / opts.target_bcp47;
+    const std::filesystem::path lxp_dir = std::filesystem::path(get_cache_root_dir()) / "LXP" / opts.target_bcp47;
+
+    auto has_cached_cbs = [&]() {
+        std::error_code ec;
+        if (!std::filesystem::exists(cbs_dir, ec)) return false;
+        for (const auto& e : std::filesystem::directory_iterator(cbs_dir, ec)) {
+            if (e.is_regular_file() && e.path().extension() == ".cab") return true;
+        }
+        return false;
+    };
+
+    // Step 1.5: If target is neither installed nor cached locally, auto-download the single best build now!
+    std::string best_lxp = pick_best_cached_lxp(lxp_dir, os.build);
+    if (!already_installed && !has_cached_cbs() && best_lxp.empty()) {
+        if (auto item = find_language_by_tag(opts.target_bcp47)) {
+            emit(12, "HTTP", "Language pack not cached yet — downloading single best build for " + opts.target_bcp47 + "...");
+            DownloadControl dl_ctrl;
+            std::string cbs_path, cbs_err;
+            download_cbs_lp_inline(*item, os, dl_ctrl, cbs_path, on_progress, on_log, cbs_err);
+            if (opts.install_lxp && (os.family == OsFamily::Win10Modern || os.family == OsFamily::Win11)) {
+                std::vector<std::string> lxp_files;
+                std::string lxp_err;
+                if (!download_lxp_inline(*item, os, dl_ctrl, lxp_files, on_progress, on_log, lxp_err)) {
+                    if (on_log) on_log("FE3", "Auto-download LXP note: " + lxp_err);
+                }
+            }
+            best_lxp = pick_best_cached_lxp(lxp_dir, os.build);
+        }
+    }
+
     // Step 2: Open DISM session & install cached CBS LP / LXP / FODs
     DismEngine dism;
     if (!dism.initialize(error_out) || !dism.open_online_session(error_out)) {
@@ -169,49 +332,78 @@ bool execute_full_language_switch(const SyncOptions& opts,
     }
 
     const std::string old_lp_pkg = dism.find_language_pack_package(os.active_ui_lang, error_out);
+    bool pack_installed_ok = already_installed;
+    std::string last_install_err;
 
     // Install any cached CBS .cab for target language
-    const std::filesystem::path cbs_dir = std::filesystem::path(get_cache_root_dir()) / "CBS" / opts.target_bcp47;
     if (std::filesystem::exists(cbs_dir)) {
         for (const auto& entry : std::filesystem::directory_iterator(cbs_dir)) {
             if (entry.path().extension() == ".cab") {
-                emit(22, "DISM", "Installing CBS language pack: " + entry.path().filename().string());
-                if (!dism.add_package(entry.path().string(), &cancel_flag, on_progress, error_out)) {
-                    return false;
+                emit(25, "DISM", "Installing CBS language pack: " + entry.path().filename().string());
+                std::string cerr;
+                if (dism.add_package(entry.path().string(), &cancel_flag, on_progress, cerr)) {
+                    pack_installed_ok = true;
+                } else {
+                    last_install_err = cerr;
+                    if (on_log) on_log("DISM", "CBS install warning: " + cerr);
                 }
             }
         }
     }
 
-    // Install cached Store-free LXP .appx/.msix on Win10 1803+ / Win11
+    // Install ONLY the single best matching LXP .appx/.msix on Win10 1803+ / Win11
+    // Registers BOTH for active user (Add-AppxPackage) AND for all users (Add-ProvisionedAppxPackage)
     if (opts.install_lxp && (os.family == OsFamily::Win10Modern || os.family == OsFamily::Win11)) {
-        const std::filesystem::path lxp_dir = std::filesystem::path(get_cache_root_dir()) / "LXP" / opts.target_bcp47;
-        if (std::filesystem::exists(lxp_dir)) {
-            for (const auto& entry : std::filesystem::directory_iterator(lxp_dir)) {
-                auto ext = entry.path().extension().string();
-                if (ext == ".appx" || ext == ".msix" || ext == ".appxbundle" || ext == ".msixbundle") {
-                    emit(45, "LXP", "Provisioning Store-free LXP: " + entry.path().filename().string());
-                    if (!dism.add_provisioned_lxp(entry.path().string(), "", on_log, error_out)) {
-                        return false;
-                    }
-                }
+        if (!best_lxp.empty()) {
+            emit(42, "LXP", "Installing LXP package: " + std::filesystem::path(best_lxp).filename().string());
+            std::string user_err, prov_err;
+            bool user_ok = dism.register_user_lxp(best_lxp, on_log, user_err);
+            if (!user_ok && on_log) on_log("LXP", "User registration note: " + user_err);
+
+            bool prov_ok = dism.add_provisioned_lxp(best_lxp, "", on_log, prov_err);
+            if (!prov_ok && on_log) on_log("LXP", "Machine provisioning note: " + prov_err);
+
+            if (user_ok || prov_ok) {
+                pack_installed_ok = true;
+            } else {
+                last_install_err = user_err + " | " + prov_err;
             }
         }
+
+        // Windows 11 22H2+ native Install-Language fallback if offline LXP did not succeed
+        if (!pack_installed_ok && os.build >= 22621) {
+            emit(52, "WIN11", "Falling back to Windows 11 Install-Language -Language " + opts.target_bcp47 + "...");
+            std::string ps_err;
+            if (dism.install_windows_language_ps(opts.target_bcp47, opts.copy_to_welcome_screen, on_log, ps_err)) {
+                pack_installed_ok = true;
+            } else {
+                last_install_err = ps_err;
+                if (on_log) on_log("WIN11", "Install-Language note: " + ps_err);
+            }
+        }
+    }
+
+    if (!pack_installed_ok) {
+        dism.close_session();
+        error_out = "No language pack could be installed for " + opts.target_bcp47 +
+                    (last_install_err.empty() ? " (download failed or no package cached)" : (": " + last_install_err));
+        return false;
     }
 
     // Add Basic typing FOD on Win10/11
     if (opts.install_basic_fods && (os.family == OsFamily::Win10Modern || os.family == OsFamily::Win11)) {
         const std::string basic_cap = "Language.Basic~~~" + opts.target_bcp47 + "~0.0.1.0";
-        emit(60, "FOD", "Installing capability " + basic_cap + "...");
+        emit(64, "FOD", "Installing capability " + basic_cap + "...");
         std::string fod_err;
         if (!dism.add_capability(basic_cap, "", &cancel_flag, on_progress, fod_err)) {
             if (on_log) on_log("FOD", "Non-fatal FOD warning: " + fod_err);
         }
     }
 
-    // Step 3: Atomic intl.cpl sync (User + Welcome Screen + New Users + System Locale)
-    emit(74, "INTL", "Syncing Display Language, Welcome Screen, New Users & System Locale...");
+    // Step 3: Atomic intl.cpl + Win10/11 Set-WinUILanguageOverride sync
+    emit(76, "INTL", "Syncing Display Language, Welcome Screen, New Users & System Locale...");
     if (!apply_atomic_intl_sync(opts, os, on_log, error_out)) {
+        dism.close_session();
         return false;
     }
 
@@ -219,8 +411,9 @@ bool execute_full_language_switch(const SyncOptions& opts,
     const bool must_remove_old = os.single_language_lock || opts.remove_old_language;
     if (must_remove_old && !old_lp_pkg.empty() &&
         _stricmp(os.active_ui_lang.c_str(), opts.target_bcp47.c_str()) != 0) {
-        emit(84, "SWAP", "Single Language Clean Swap: removing previous pack " + old_lp_pkg);
+        emit(86, "SWAP", "Single Language Clean Swap: removing previous pack " + old_lp_pkg);
         if (!dism.remove_package_by_name(old_lp_pkg, &cancel_flag, on_progress, error_out)) {
+            dism.close_session();
             return false;
         }
     }
@@ -249,7 +442,7 @@ bool execute_full_language_switch(const SyncOptions& opts,
                       "). Run Windows Update once after reboot to localize recent security-update strings.");
     }
 
-    emit(100, "DONE", "Language switch to " + opts.target_bcp47 + " complete. Single reboot required.");
+    emit(100, "DONE", "Language switch to " + opts.target_bcp47 + " complete! Sign out or reboot Windows to activate.");
     return true;
 }
 

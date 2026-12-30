@@ -64,6 +64,14 @@ std::vector<Fe3DownloadFile> parse_fe3_download_urls(const std::string& soap_xml
 // Parses Microsoft CDN P1=<unix_ts> expiry timestamp from a signed FE3 URL
 uint64_t parse_cdn_url_expiry(const std::string& url);
 
+// Parses 4-part package version (e.g. "_26100.42.155.0_") from an LXP filename
+bool parse_package_version_quad(const std::string& filename, uint32_t out[4]);
+
+// Selects the single best unencrypted installable LXP package matching os_build
+// (avoids downloading all ~18 historical OS build versions returned by Microsoft FE3)
+std::optional<Fe3DownloadFile> select_best_lxp_download(const std::vector<Fe3DownloadFile>& files,
+                                                        uint32_t os_build);
+
 // --- intl.cpl Atomic Globalization XML (Windows 8 / 8.1 / 10 / 11) ---
 std::string build_intl_unattend_xml(const SyncOptions& opts, const std::string& keyboard_id);
 

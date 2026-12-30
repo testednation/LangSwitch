@@ -378,7 +378,9 @@ void populate_audit_and_rows(AppState& st) {
         WinLangRow row;
         row.item = item;
         bool is_active = (_stricmp(item.bcp47.c_str(), st.os.active_ui_lang.c_str()) == 0);
-        bool is_installed = is_active;
+        bool is_pending = !st.os.pending_ui_lang.empty() &&
+                          (_stricmp(item.bcp47.c_str(), st.os.pending_ui_lang.c_str()) == 0);
+        bool is_installed = is_active || is_pending;
         for (const auto& inst : st.os.installed_ui_langs) {
             if (_stricmp(inst.c_str(), item.bcp47.c_str()) == 0) {
                 is_installed = true;
@@ -394,6 +396,10 @@ void populate_audit_and_rows(AppState& st) {
             row.state = LangInstallState::Active;
             row.percent = 100;
             row.status_text = "Active Display Language";
+        } else if (is_pending) {
+            row.state = LangInstallState::Installed;
+            row.percent = 100;
+            row.status_text = "Switched! Sign out or reboot Windows to activate";
         } else if (is_installed) {
             row.state = LangInstallState::Installed;
             row.percent = 100;
@@ -401,7 +407,7 @@ void populate_audit_and_rows(AppState& st) {
         } else if (is_cached) {
             row.state = LangInstallState::CachedVerified;
             row.percent = 100;
-            row.status_text = "Cached & Verified (Ready to Install)";
+            row.status_text = "Cached & Verified — Click 'Apply & Sync Selected'";
         } else {
             row.state = LangInstallState::AvailableOnline;
             row.percent = 0;
@@ -773,7 +779,8 @@ void start_inline_win_download(AppState& st) {
 
     row.state = LangInstallState::Downloading;
     row.percent = 0;
-    row.status_text = "Resolving Microsoft CDN (CBS + LXP)...";
+    row.status_text = "Resolving Microsoft CDN (single best build)...";
+    EnableWindow(st.btn_win_dl, FALSE);
     rebuild_win_listview(st);
 
     LanguageCatalogItem item_copy = row.item;
@@ -816,7 +823,7 @@ void start_inline_win_download(AppState& st) {
         done_ev.done = true;
         done_ev.failed = !ok;
         done_ev.percent = ok ? 100 : 0;
-        done_ev.message = ok ? "Cached & Verified (Ready to Install)" : ("Error: " + err);
+        done_ev.message = ok ? "Cached & Verified — Click 'Apply & Sync Selected'" : ("Error: " + err);
         post_progress(hwnd, done_ev);
 
         std::lock_guard<std::mutex> lk(st.worker_mu);
@@ -1701,7 +1708,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 SetWindowTextW(st->global_status, utf8_to_wide(ev->message).c_str());
                 SendMessageW(st->global_progress, PBM_SETPOS, std::clamp(ev->percent, 0, 100), 0);
 
-                // Update matching Windows language row inline progress bar
+                // Update matching Windows language row inline progress bar & ListView column 3 text
                 for (size_t i = 0; i < st->win_rows.size(); ++i) {
                     if (_stricmp(st->win_rows[i].item.bcp47.c_str(), ev->tag.c_str()) == 0) {
                         st->win_rows[i].percent = ev->percent;
@@ -1712,12 +1719,31 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         } else {
                             st->win_rows[i].state = (ev->stage == "PAUSED") ? LangInstallState::Paused : LangInstallState::Downloading;
                         }
+                        for (size_t vis = 0; vis < st->visible_win_indices.size(); ++vis) {
+                            if (st->visible_win_indices[vis] == i) {
+                                std::wstring col3 = utf8_to_wide(st->win_rows[i].status_text);
+                                ListView_SetItemText(st->list_win, static_cast<int>(vis), 3, const_cast<LPWSTR>(col3.c_str()));
+                                break;
+                            }
+                        }
                         InvalidateRect(st->list_win, nullptr, FALSE);
                         break;
                     }
                 }
+                if (ev->stage == "WIN_DL" && ev->done) {
+                    EnableWindow(st->btn_win_dl, TRUE);
+                }
                 if (ev->stage == "APPLY" && ev->done) {
                     EnableWindow(st->btn_win_apply, TRUE);
+                    if (ev->failed) {
+                        MessageBoxW(hwnd,
+                            utf8_to_wide(ev->message + "\n\nCheck the 'Health & Live Logs' tab for details, or use Tab 4 Tier-3 Fallback (.ini Shim / Static .mui).").c_str(),
+                            L"LangSwitch — Apply Failed", MB_ICONERROR);
+                    } else {
+                        MessageBoxW(hwnd,
+                            utf8_to_wide(ev->message + "\n\nWindows requires signing out or rebooting to activate the new display language.").c_str(),
+                            L"LangSwitch — Language Switched", MB_ICONINFORMATION);
+                    }
                 }
             }
             delete ev;
@@ -2024,7 +2050,7 @@ bool run_gui_screenshots(HINSTANCE hInstance, const std::string& out_dir, std::s
     AppState state;
     state.hinst = hInstance;
     HWND hwnd = CreateWindowExW(
-        0, cls_name, L"LangSwitch v0.4.0 — Windows 8-11 & Office Language Manager",
+        0, cls_name, L"LangSwitch v0.4.1 — Windows 8-11 & Office Language Manager",
         WS_OVERLAPPEDWINDOW, 40, 40, 960, 650,
         nullptr, nullptr, hInstance, &state);
     if (!hwnd) {

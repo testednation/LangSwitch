@@ -51,11 +51,22 @@ public:
                         const ProgressCallback& on_progress,
                         std::string& error_out);
 
-    // Provisions an LXP .appx/.msix Store-free (via DismAddProvisionedAppxPackage or dism.exe fallback).
+    // Provisions an LXP .appx/.msix Store-free for all users (dism.exe /Add-ProvisionedAppxPackage).
     bool add_provisioned_lxp(const std::string& appx_path,
                              const std::string& license_xml_path,
                              const LogCallback& on_log,
                              std::string& error_out);
+
+    // Registers an LXP .appx/.msix immediately for the active user via Add-AppxPackage.
+    bool register_user_lxp(const std::string& appx_path,
+                           const LogCallback& on_log,
+                           std::string& error_out);
+
+    // Windows 11 22H2+ native fallback: Install-Language -Language <bcp47> (LanguagePackManagement module).
+    bool install_windows_language_ps(const std::string& bcp47,
+                                     bool copy_to_settings,
+                                     const LogCallback& on_log,
+                                     std::string& error_out);
 
     // Mount / unmount offline WIM (for WinRE or install.wim pre-localization).
     bool mount_image(const std::string& wim_path,

@@ -504,6 +504,112 @@ std::vector<Fe3DownloadFile> parse_fe3_download_urls(const std::string& soap_xml
     return files;
 }
 
+bool parse_package_version_quad(const std::string& filename, uint32_t out[4]) {
+    out[0] = out[1] = out[2] = out[3] = 0;
+    // Scan for "_MAJOR.MINOR.BUILD.REV_" (or digits.digits.digits.digits)
+    for (size_t i = 0; i < filename.size(); ++i) {
+        if (!std::isdigit(static_cast<unsigned char>(filename[i]))) continue;
+        if (i > 0 && filename[i - 1] != '_' && filename[i - 1] != '-' && filename[i - 1] != '.') continue;
+        uint32_t parts[4]{};
+        size_t pos = i;
+        bool ok = true;
+        for (int k = 0; k < 4; ++k) {
+            if (pos >= filename.size() || !std::isdigit(static_cast<unsigned char>(filename[pos]))) {
+                ok = false;
+                break;
+            }
+            uint64_t v = 0;
+            while (pos < filename.size() && std::isdigit(static_cast<unsigned char>(filename[pos]))) {
+                v = v * 10 + static_cast<uint64_t>(filename[pos] - '0');
+                ++pos;
+            }
+            parts[k] = static_cast<uint32_t>(v);
+            if (k < 3) {
+                if (pos >= filename.size() || filename[pos] != '.') {
+                    ok = false;
+                    break;
+                }
+                ++pos;
+            }
+        }
+        if (ok && parts[0] >= 10000) {
+            for (int k = 0; k < 4; ++k) out[k] = parts[k];
+            return true;
+        }
+    }
+    return false;
+}
+
+std::optional<Fe3DownloadFile> select_best_lxp_download(const std::vector<Fe3DownloadFile>& files,
+                                                        uint32_t os_build) {
+    struct Candidate {
+        size_t index = 0;
+        bool has_ver = false;
+        uint32_t ver[4]{};
+        bool is_bundle = false;
+    };
+
+    std::vector<Candidate> cands;
+    for (size_t i = 0; i < files.size(); ++i) {
+        const std::string low = to_lower_copy(files[i].file_name);
+        if (low.find(".blockmap") != std::string::npos) continue;
+        if (low.ends_with(".cab") || low.starts_with("abm_")) continue;
+        // Skip encrypted Store packages (.eappx / .emsix) — cannot be sideloaded without Store license
+        if (low.ends_with(".eappx") || low.ends_with(".emsix") ||
+            low.ends_with(".eappxbundle") || low.ends_with(".emsixbundle")) {
+            continue;
+        }
+        bool installable = low.ends_with(".appx") || low.ends_with(".msix") ||
+                           low.ends_with(".appxbundle") || low.ends_with(".msixbundle") ||
+                           low.empty();
+        if (!installable) continue;
+
+        Candidate c;
+        c.index = i;
+        c.has_ver = parse_package_version_quad(files[i].file_name, c.ver);
+        c.is_bundle = low.ends_with(".appxbundle") || low.ends_with(".msixbundle");
+        cands.push_back(c);
+    }
+
+    if (cands.empty()) return std::nullopt;
+
+    auto ver_greater = [](const uint32_t a[4], const uint32_t b[4]) {
+        for (int k = 0; k < 4; ++k) {
+            if (a[k] != b[k]) return a[k] > b[k];
+        }
+        return false;
+    };
+
+    const uint32_t target_build = os_build ? os_build : 26100;
+    const Candidate* best_le = nullptr;
+    const Candidate* best_any = nullptr;
+
+    for (const auto& c : cands) {
+        if (c.has_ver && c.ver[0] <= target_build) {
+            if (!best_le || ver_greater(c.ver, best_le->ver) ||
+                (c.ver[0] == best_le->ver[0] && c.ver[1] == best_le->ver[1] &&
+                 c.ver[2] == best_le->ver[2] && c.ver[3] == best_le->ver[3] &&
+                 c.is_bundle && !best_le->is_bundle)) {
+                best_le = &c;
+            }
+        }
+        if (!best_any) {
+            best_any = &c;
+        } else if (c.has_ver && !best_any->has_ver) {
+            best_any = &c;
+        } else if (c.has_ver && best_any->has_ver) {
+            // If all builds are above target_build, prefer the closest major build with highest minor/rev
+            if (c.ver[0] < best_any->ver[0] ||
+                (c.ver[0] == best_any->ver[0] && ver_greater(c.ver, best_any->ver))) {
+                best_any = &c;
+            }
+        }
+    }
+
+    const Candidate* chosen = best_le ? best_le : best_any;
+    return files[chosen->index];
+}
+
 std::string build_intl_unattend_xml(const SyncOptions& opts, const std::string& keyboard_id) {
     std::ostringstream os;
     os << R"(<gs:GlobalizationServices xmlns:gs="urn:longhornGlobalizationUnattend">)" << "\n"

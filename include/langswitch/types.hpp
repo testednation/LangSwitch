@@ -46,6 +46,7 @@ struct OsInfo {
     bool store_installed = false;
     bool is_elevated = false;
     std::string active_ui_lang;     // e.g. "en-US"
+    std::string pending_ui_lang;    // e.g. "fr-CA" when PreferredUILanguagesPending is set
     std::string system_locale;      // e.g. "en-US"
     std::vector<std::string> installed_ui_langs;
 };

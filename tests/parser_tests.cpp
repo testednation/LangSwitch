@@ -200,6 +200,30 @@ int main() {
     assert(u16_to_utf8(blk_rt[7]) == "Enregistrer &sous...");
     assert(blk_rt[15].empty());
 
-    std::cout << "All LangSwitch v0.4.0 portable parser, catalog, .langkit, overlay, RT_STRING & i18n tests passed!\n";
+    // 9. v0.4.1: Single best OS-matched LXP build selector (prevents downloading all ~18 historical builds)
+    uint32_t vq[4]{};
+    bool vq_ok = parse_package_version_quad("Microsoft.LanguageExperiencePackfr-CA_26100.42.155.0_neutral__8wekyb3d8bbwe.appx", vq);
+    assert(vq_ok);
+    assert(vq[0] == 26100 && vq[1] == 42 && vq[2] == 155 && vq[3] == 0);
+    (void)vq_ok;
+    (void)vq;
+    std::vector<Fe3DownloadFile> fe3_hist = {
+        {"https://cdn/17763", "Microsoft.LanguageExperiencePackfr-CA_17763.19.72.0_neutral__8wekyb3d8bbwe.appx", "", 0},
+        {"https://cdn/19041", "Microsoft.LanguageExperiencePackfr-CA_19041.68.210.0_neutral__8wekyb3d8bbwe.appx", "", 0},
+        {"https://cdn/22621", "Microsoft.LanguageExperiencePackfr-CA_22621.45.217.0_neutral__8wekyb3d8bbwe.appx", "", 0},
+        {"https://cdn/26058", "Microsoft.LanguageExperiencePackfr-CA_26058.1.1.0_neutral__8wekyb3d8bbwe.appx", "", 0},
+        {"https://cdn/26100_old", "Microsoft.LanguageExperiencePackfr-CA_26100.12.50.0_neutral__8wekyb3d8bbwe.appx", "", 0},
+        {"https://cdn/26100_new", "Microsoft.LanguageExperiencePackfr-CA_26100.42.155.0_neutral__8wekyb3d8bbwe.appx", "", 0},
+        {"https://cdn/26100_enc", "Microsoft.LanguageExperiencePackfr-CA_26100.99.999.0_neutral__8wekyb3d8bbwe.eappx", "", 0},
+        {"https://cdn/blockmap", "Microsoft.LanguageExperiencePackfr-CA_26100.42.155.0_neutral__8wekyb3d8bbwe.BlockMap", "", 0}
+    };
+    auto pick_26100 = select_best_lxp_download(fe3_hist, 26100);
+    assert(pick_26100.has_value() && pick_26100->url == "https://cdn/26100_new");
+    auto pick_22631 = select_best_lxp_download(fe3_hist, 22631);
+    assert(pick_22631.has_value() && pick_22631->url == "https://cdn/22621");
+    auto pick_19045 = select_best_lxp_download(fe3_hist, 19045);
+    assert(pick_19045.has_value() && pick_19045->url == "https://cdn/19041");
+
+    std::cout << "All LangSwitch v0.4.1 portable parser, catalog, .langkit, overlay, RT_STRING, LXP selector & i18n tests passed!\n";
     return 0;
 }

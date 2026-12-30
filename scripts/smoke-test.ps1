@@ -84,7 +84,7 @@ $stub = Join-Path $resolvedDir "LangSwitch.exe"
 
 # 2. Direct x64 CLI audit & full Win32 GUI/crypto/profile/Tier-3 smoke suite
 Invoke-Checked -Label "x64 --audit" -ExePath $x64 -ArgsList @("--audit") -MustContain @(
-    "LangSwitch v0.4.0 System Audit",
+    "LangSwitch v0.4.1 System Audit",
     "Build: 64-bit (x64)",
     "Active UI:"
 )
@@ -104,7 +104,7 @@ Invoke-Checked -Label "x64 --smoke-test" -ExePath $x64 -ArgsList @("--smoke-test
 
 # 3. Direct x86 (WoW64) CLI audit & full Win32 GUI/crypto/profile/Tier-3 smoke suite
 Invoke-Checked -Label "x86 --audit" -ExePath $x86 -ArgsList @("--audit") -MustContain @(
-    "LangSwitch v0.4.0 System Audit",
+    "LangSwitch v0.4.1 System Audit",
     "Build: 32-bit (x86)",
     "Active UI:"
 )
@@ -118,7 +118,7 @@ Invoke-Checked -Label "x86 --smoke-test" -ExePath $x86 -ArgsList @("--smoke-test
 
 # 4. Universal LangSwitch.exe stub -> auto-dispatch to native x64 + handle inheritance
 Invoke-Checked -Label "Universal Stub --audit" -ExePath $stub -ArgsList @("--audit") -MustContain @(
-    "LangSwitch v0.4.0 System Audit",
+    "LangSwitch v0.4.1 System Audit",
     "Build: 64-bit (x64)"
 )
 Invoke-Checked -Label "Universal Stub --smoke-test" -ExePath $stub -ArgsList @("--smoke-test") -MustContain @(
@@ -127,7 +127,7 @@ Invoke-Checked -Label "Universal Stub --smoke-test" -ExePath $stub -ArgsList @("
 
 # 5. Non-destructive CLI commands (--help & --reclaim)
 Invoke-Checked -Label "x64 --help" -ExePath $x64 -ArgsList @("--help") -MustContain @(
-    "LangSwitch v0.4.0 CLI Usage:"
+    "LangSwitch v0.4.1 CLI Usage:"
 )
 Invoke-Checked -Label "x64 --reclaim" -ExePath $x64 -ArgsList @("--reclaim") -MustContain @(
     "Reclaimed"

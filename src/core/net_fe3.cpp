@@ -358,6 +358,26 @@ DownloadResult download_file_inline(
             continue; // Loop back into pause wait & resume with Range:
         }
 
+        if (done_bytes == 0 || (total_bytes > 0 && done_bytes < total_bytes)) {
+            res.error = "Download interrupted (" + std::to_string(done_bytes) + "/" +
+                        std::to_string(total_bytes) + " bytes) — .part preserved for resume";
+            return res;
+        }
+
+        if (on_progress) {
+            ProgressEvent ev;
+            ev.tag = tag;
+            ev.stage = "HTTP";
+            ev.bytes_done = done_bytes;
+            ev.bytes_total = total_bytes ? total_bytes : done_bytes;
+            ev.percent = 100;
+            char msg[128];
+            std::snprintf(msg, sizeof(msg), "Downloaded %.1f MB (100%%) — Verifying...",
+                          done_bytes / 1048576.0);
+            ev.message = msg;
+            on_progress(ev);
+        }
+
         std::filesystem::remove(dest_path, ec);
         std::filesystem::rename(part_path, dest_path, ec);
         if (ec) {
@@ -629,46 +649,73 @@ bool download_lxp_inline(const LanguageCatalogItem& lang,
         return false;
     }
 
+    auto selected = select_best_lxp_download(urls, os.build);
+    if (!selected) {
+        error_out = "No installable unencrypted LXP package (.appx/.msix) found in FE3 response";
+        return false;
+    }
+
     const std::filesystem::path lxp_dir = std::filesystem::path(get_cache_root_dir()) / "LXP" / lang.bcp47;
     std::error_code ec;
     std::filesystem::create_directories(lxp_dir, ec);
 
-    for (size_t i = 0; i < urls.size(); ++i) {
-        const auto& f = urls[i];
-        if (f.file_name.find(".BlockMap") != std::string::npos) continue;
+    const std::string fname = selected->file_name.empty() ? (lang.bcp47 + "_lxp.appx") : selected->file_name;
+    const std::filesystem::path dest_path = lxp_dir / fname;
+    const std::string dest = dest_path.string();
 
-        const std::string dest = (lxp_dir / (f.file_name.empty() ? ("lxp_" + std::to_string(i) + ".appx") : f.file_name)).string();
-        if (on_log) on_log("HTTP", "Downloading " + f.file_name + " inline...");
+    if (on_log) {
+        on_log("FE3", "Selected single best LXP for Build " + std::to_string(os.build) + " from " +
+                      std::to_string(urls.size()) + " CDN file(s): " + fname);
+    }
 
-        auto refresh_fn = [&]() -> std::string {
-            std::vector<Fe3DownloadFile> fresh;
-            std::string dummy_err;
-            if (resolve_fe3_lxp_downloads(lang, os, fresh, nullptr, dummy_err) && i < fresh.size()) {
-                return fresh[i].url;
-            }
-            return {};
-        };
-
-        auto dl = download_file_inline(lang.bcp47, f.url, dest, ctrl, on_progress, refresh_fn);
-        if (!dl.ok) {
-            error_out = dl.error;
-            return false;
+    // Remove stale mismatched LXP files from older builds in this cache folder so Apply only installs the right build
+    for (const auto& entry : std::filesystem::directory_iterator(lxp_dir, ec)) {
+        if (!entry.is_regular_file()) continue;
+        std::string ename = entry.path().filename().string();
+        if (_stricmp(ename.c_str(), fname.c_str()) != 0 &&
+            _stricmp(ename.c_str(), (fname + ".part").c_str()) != 0) {
+            std::filesystem::remove(entry.path(), ec);
         }
+    }
 
-        if (on_log) on_log("VERIFY", f.file_name + " SHA-256=" + dl.sha256_hex.substr(0, 16) + "...");
-        std::string sig_err;
-        if (verify_file_authenticode(dest, sig_err)) {
-            if (on_log) on_log("VERIFY", f.file_name + " Authenticode signature verified.");
-        } else {
-            if (on_log) on_log("VERIFY", f.file_name + " note: " + sig_err);
+    // Reuse already-downloaded matching file if present and non-empty (> 100 KB)
+    if (std::filesystem::exists(dest_path, ec) && std::filesystem::file_size(dest_path, ec) > 102400) {
+        std::string sha, sha_err;
+        compute_file_sha256_hex(dest, sha, sha_err);
+        if (on_log) {
+            on_log("CACHE", "Reusing verified cached LXP: " + fname + " (SHA-256=" + sha.substr(0, 16) + "...)");
         }
         cached_files_out.push_back(dest);
+        return true;
     }
 
-    if (cached_files_out.empty()) {
-        error_out = "No installable LXP package files were found in FE3 response";
+    if (on_log) on_log("HTTP", "Downloading [1/1] " + fname + " inline...");
+
+    auto refresh_fn = [&]() -> std::string {
+        std::vector<Fe3DownloadFile> fresh;
+        std::string dummy_err;
+        if (resolve_fe3_lxp_downloads(lang, os, fresh, nullptr, dummy_err)) {
+            if (auto pick = select_best_lxp_download(fresh, os.build)) {
+                return pick->url;
+            }
+        }
+        return {};
+    };
+
+    auto dl = download_file_inline(lang.bcp47, selected->url, dest, ctrl, on_progress, refresh_fn);
+    if (!dl.ok) {
+        error_out = dl.error;
         return false;
     }
+
+    if (on_log) on_log("VERIFY", fname + " SHA-256=" + dl.sha256_hex.substr(0, 16) + "...");
+    std::string sig_err;
+    if (verify_file_authenticode(dest, sig_err)) {
+        if (on_log) on_log("VERIFY", fname + " Authenticode signature verified.");
+    } else {
+        if (on_log) on_log("VERIFY", fname + " note: " + sig_err);
+    }
+    cached_files_out.push_back(dest);
     return true;
 }
 

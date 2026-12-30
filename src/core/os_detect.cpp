@@ -189,17 +189,51 @@ OsInfo detect_os_info() {
         RegCloseKey(hmui);
     }
 
+    // Check HKCU\Control Panel\Desktop\PreferredUILanguagesPending (set when a new display language awaits sign-out/reboot)
+    HKEY hdesk = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Control Panel\\Desktop", 0, KEY_READ, &hdesk) == ERROR_SUCCESS) {
+        wchar_t pbuf[256]{};
+        DWORD pcb = sizeof(pbuf);
+        DWORD ptype = 0;
+        if (RegQueryValueExW(hdesk, L"PreferredUILanguagesPending", nullptr, &ptype,
+                             reinterpret_cast<LPBYTE>(pbuf), &pcb) == ERROR_SUCCESS &&
+            (ptype == REG_MULTI_SZ || ptype == REG_SZ) && pbuf[0] != L'\0') {
+            info.pending_ui_lang = wide_to_utf8(pbuf);
+        }
+        RegCloseKey(hdesk);
+    }
+
     wchar_t sys_loc[LOCALE_NAME_MAX_LENGTH]{};
     if (GetSystemDefaultLocaleName(sys_loc, LOCALE_NAME_MAX_LENGTH) > 0) {
         info.system_locale = wide_to_utf8(sys_loc);
     }
 
-    // Quick Store presence check (missing on LTSC / debloated builds)
+    // Store presence check + enumerate provisioned Microsoft.LanguageExperiencePack<bcp47>_* packages
     HKEY hstore = nullptr;
     if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
                       L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Appx\\AppxAllUserStore\\Applications",
                       0, KEY_READ, &hstore) == ERROR_SUCCESS) {
         info.store_installed = true;
+        wchar_t app_name[256];
+        DWORD idx = 0;
+        constexpr const wchar_t* kLxpPrefix = L"Microsoft.LanguageExperiencePack";
+        const size_t kPrefixLen = wcslen(kLxpPrefix);
+        while (true) {
+            DWORD nlen = 256;
+            if (RegEnumKeyExW(hstore, idx++, app_name, &nlen, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+            if (_wcsnicmp(app_name, kLxpPrefix, kPrefixLen) == 0) {
+                const wchar_t* rest = app_name + kPrefixLen;
+                const wchar_t* us = wcschr(rest, L'_');
+                if (us && us > rest) {
+                    std::string tag = wide_to_utf8(std::wstring(rest, static_cast<size_t>(us - rest)));
+                    bool dup = false;
+                    for (const auto& existing : info.installed_ui_langs) {
+                        if (_stricmp(existing.c_str(), tag.c_str()) == 0) { dup = true; break; }
+                    }
+                    if (!dup) info.installed_ui_langs.push_back(tag);
+                }
+            }
+        }
         RegCloseKey(hstore);
     }
 

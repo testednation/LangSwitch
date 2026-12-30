@@ -82,21 +82,76 @@ void CALLBACK dism_progress_trampoline(UINT current, UINT total, PVOID user_data
     }
 }
 
-bool run_process_wait(const std::wstring& cmdline, DWORD& exit_code_out, std::string& error_out) {
+bool run_process_wait(const std::wstring& cmdline, DWORD& exit_code_out, std::string& output_out, std::string& error_out) {
+    output_out.clear();
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+
+    HANDLE h_read = nullptr, h_write = nullptr;
+    CreatePipe(&h_read, &h_write, &sa, 0);
+    if (h_read) SetHandleInformation(h_read, HANDLE_FLAG_INHERIT, 0);
+
     STARTUPINFOW si{};
     si.cb = sizeof(si);
+    if (h_write) {
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdOutput = h_write;
+        si.hStdError = h_write;
+        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    }
     PROCESS_INFORMATION pi{};
     std::wstring mutable_cmd = cmdline;
-    if (!CreateProcessW(nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE,
+    if (!CreateProcessW(nullptr, mutable_cmd.data(), nullptr, nullptr, h_write ? TRUE : FALSE,
                         CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        if (h_read) CloseHandle(h_read);
+        if (h_write) CloseHandle(h_write);
         error_out = "CreateProcessW failed (" + std::to_string(GetLastError()) + ")";
         return false;
     }
+    if (h_write) CloseHandle(h_write);
+
+    if (h_read) {
+        char buf[4096];
+        DWORD got = 0;
+        while (ReadFile(h_read, buf, sizeof(buf), &got, nullptr) && got > 0) {
+            if (output_out.size() < 32768) {
+                output_out.append(buf, got);
+            }
+        }
+        CloseHandle(h_read);
+    }
+
     WaitForSingleObject(pi.hProcess, INFINITE);
     GetExitCodeProcess(pi.hProcess, &exit_code_out);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return true;
+}
+
+std::string summarize_proc_output(const std::string& raw) {
+    std::string out;
+    out.reserve(std::min<size_t>(raw.size(), 400));
+    for (char c : raw) {
+        if (c == '\r' || c == '\n' || c == '\t') {
+            if (!out.empty() && out.back() != ' ') out.push_back(' ');
+        } else if (static_cast<unsigned char>(c) >= 32) {
+            out.push_back(c);
+        }
+        if (out.size() >= 360) break;
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
+std::wstring ps_single_quote(const std::string& s) {
+    std::string esc;
+    esc.reserve(s.size() + 8);
+    for (char c : s) {
+        if (c == '\'') esc += "''";
+        else esc.push_back(c);
+    }
+    return utf8_to_wide(esc);
 }
 
 } // namespace
@@ -340,13 +395,60 @@ bool DismEngine::add_provisioned_lxp(const std::string& appx_path,
     } else {
         cmd += L" /SkipLicense";
     }
-    if (on_log) on_log("LXP", "Provisioning Store-free LXP: " + appx_path);
+    if (on_log) on_log("LXP", "Provisioning Store-free LXP for all users: " + appx_path);
     DWORD exit_code = 0;
-    if (!run_process_wait(cmd, exit_code, error_out)) return false;
+    std::string out;
+    if (!run_process_wait(cmd, exit_code, out, error_out)) return false;
+    std::string summary = summarize_proc_output(out);
     if (exit_code != 0 && exit_code != ERROR_SUCCESS_REBOOT_REQUIRED) {
-        error_out = "dism.exe /Add-ProvisionedAppxPackage exited with " + std::to_string(exit_code);
+        error_out = "dism.exe /Add-ProvisionedAppxPackage exited with " + std::to_string(exit_code) +
+                    (summary.empty() ? "" : (": " + summary));
         return false;
     }
+    if (on_log) on_log("LXP", "Provisioned LXP cleanly (exit " + std::to_string(exit_code) + ").");
+    return true;
+}
+
+bool DismEngine::register_user_lxp(const std::string& appx_path,
+                                   const LogCallback& on_log,
+                                   std::string& error_out) {
+    std::wstring cmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \""
+                       L"$ErrorActionPreference='Stop'; Add-AppxPackage -Path '" +
+                       ps_single_quote(appx_path) + L"'\"";
+    if (on_log) on_log("LXP", "Registering LXP for current user via Add-AppxPackage: " + appx_path);
+    DWORD exit_code = 0;
+    std::string out;
+    if (!run_process_wait(cmd, exit_code, out, error_out)) return false;
+    std::string summary = summarize_proc_output(out);
+    if (exit_code != 0) {
+        error_out = "Add-AppxPackage exited with " + std::to_string(exit_code) +
+                    (summary.empty() ? "" : (": " + summary));
+        return false;
+    }
+    if (on_log) on_log("LXP", "Registered LXP for active user cleanly.");
+    return true;
+}
+
+bool DismEngine::install_windows_language_ps(const std::string& bcp47,
+                                             bool copy_to_settings,
+                                             const LogCallback& on_log,
+                                             std::string& error_out) {
+    std::wstring cmd = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \""
+                       L"$ErrorActionPreference='Stop'; "
+                       L"if (-not (Get-Command Install-Language -ErrorAction SilentlyContinue)) { exit 99 }; "
+                       L"Install-Language -Language '" + ps_single_quote(bcp47) + L"'" +
+                       (copy_to_settings ? L" -CopyToSettings" : L"") + L"\"";
+    if (on_log) on_log("WIN11", "Running Windows Install-Language -Language " + bcp47 + "...");
+    DWORD exit_code = 0;
+    std::string out;
+    if (!run_process_wait(cmd, exit_code, out, error_out)) return false;
+    std::string summary = summarize_proc_output(out);
+    if (exit_code != 0) {
+        error_out = "Install-Language exited with " + std::to_string(exit_code) +
+                    (summary.empty() ? "" : (": " + summary));
+        return false;
+    }
+    if (on_log) on_log("WIN11", "Install-Language succeeded for " + bcp47 + ".");
     return true;
 }
 
